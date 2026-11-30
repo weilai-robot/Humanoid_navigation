@@ -1,0 +1,324 @@
+# ============================================================================
+# Nav2 参数 — MuJoCo X1 仿真 (FastLIO2 + 3D VoxelLayer + MPPI)
+# ⚠️ BT A/B 变体: 唯一差异 = default_nav_to_pose_bt_xml 指回旧 BT
+#    nav_no_spin_w_replanning.xml（无 P5 fail-fast 恢复树），其余与
+#    nav2_mujoco.yaml 逐行相同——改主文件时须同步本文件。
+#    用法: NAV2_PARAMS_YAML=nav2_mujoco_legacy_bt.yaml ./scripts/run_mujoco_nav_real.sh
+#    (r2s_chain 打圈 A/B: 旧 BT vs p5_ff 同点 --repeat N 各跑一臂)
+# ============================================================================
+# 传感器: /cloud_registered_body (FastLIO2, PointCloud2, body系)
+# TF 链: map -> odom -> base_link -> lidar_link
+#   - odom->base_link : sim2sim_nav.py 发布 (imu site 位置)
+#   - base_link->lidar_link : sim2sim_nav.py 静态TF
+#   - map->odom : FAST_LIO2 提供 (需启动 fast_lio mapping 节点)
+# 里程计: sim2sim_nav.py 发布 odom→base_link TF
+# 全局地图: mujoco.yaml (FAST_LIO2 建图后转换的 2D 栅格地图)
+# 坐标系说明: FAST_LIO2 初始化 lidar 在 Z=0,
+#   base_link(骨盆) ≈ -0.45m, 地面 ≈ -1.15m (odom系)（§七补析勘误，旧注释-1.25有误）
+# 注意: ObstacleCritic 有 bug, 用 CostCritic 替代
+# ============================================================================
+
+# --- AMCL (阶段5启用, 当前由 tf_bridge 静态 map->odom 代替) ---
+amcl:
+  ros__parameters:
+    use_sim_time: True
+    alpha1: 0.2
+    alpha2: 0.2
+    alpha3: 0.2
+    alpha4: 0.2
+    alpha5: 0.2
+    base_frame_id: "base_footprint"
+    global_frame_id: "map"
+    odom_frame_id: "odom"
+    scan_topic: "/scan"               # 阶段5: pc2scan 输出
+    robot_model_type: "nav2_amcl::DifferentialMotionModel"
+    tf_broadcast: False
+    # set_initial_pose: true            # 极其重要：启动即赋初值，防止由于等待位姿导致 TF 断裂
+    # initial_pose: [0.0, 0.0, 0.0, 0.0] # 初始位姿 (x, y, z, yaw) 根据仿真起始点修改
+
+# --- 行为树导航器 ---
+bt_navigator:
+  ros__parameters:
+    use_sim_time: True
+    global_frame: map
+    robot_base_frame: base_link
+    odom_topic: /odom
+    bt_loop_duration: 20
+    default_server_timeout: 20
+    # P1: 自定义 BT——与 nav2_real.yaml 同一份 xml（P1-堵路等待-BT改造方案.md C6'）
+    default_nav_to_pose_bt_xml: "$(find-pkg-share humanoid_sim)/behavior_trees/nav_no_spin_w_replanning.xml"
+
+# --- 控制器服务器 (MPPI) ---
+controller_server:
+  ros__parameters:
+    use_sim_time: True
+    controller_frequency: 10.0
+    min_x_velocity_threshold: 0.001
+    min_y_velocity_threshold: 0.5
+    min_theta_velocity_threshold: 0.001
+    failure_tolerance: 2.0
+    odom_topic: /odom
+    progress_checker_plugins: ["progress_checker"]
+    goal_checker_plugins: ["general_goal_checker"]
+    controller_plugins: ["FollowPath"]
+
+    progress_checker:
+      plugin: "nav2_controller::SimpleProgressChecker"
+      required_movement_radius: 0.15
+      movement_time_allowance: 35.0  # P1: 20→35 堵路时给障碍更多清除等待时间（方案 C6' 镜像 C4）
+
+    general_goal_checker:
+      plugin: "nav2_controller::SimpleGoalChecker"
+      xy_goal_tolerance: 0.35
+      yaw_goal_tolerance: 0.35
+      stateful: True
+
+    # ---- RotationShimController 包装 MPPI ----
+    # 目标在身后时：检测机器人朝向与路径角度差，超过 angular_dist_threshold 先原地旋转对齐，再交给 MPPI
+    FollowPath:
+      plugin: "nav2_rotation_shim_controller::RotationShimController"
+      primary_controller: "nav2_mppi_controller::MPPIController"
+      angular_dist_threshold: 2.785  # ~160°：仅目标几乎在正后方时触发原地旋转，其余转向交给 MPPI 走弧形，避免走廊提前拐弯
+      forward_sampling_distance: 1.5   # 0.5 → 1.5：目标在身后时路径弯曲，0.5m采样点角度不稳定，扩大采样距离使 Shim 触发更可靠
+      rotate_to_heading_angular_vel: 0.4   # 与 wz_max 一致
+      max_angular_accel: 2.0
+      simulate_ahead_time: 1.0
+      time_steps: 32
+      model_dt: 0.1                   # 与 controller_frequency=10Hz 的控制周期(100ms)匹配，MPPI 要求 model_dt ≥ 控制周期
+      batch_size: 600
+      vx_std: 0.15
+      vy_std: 0.0                     # 差速模型不需要 Y 方向采样
+      wz_std: 0.4               # 提供足够旋转采样空间以纠正朝向偏差
+      vx_max: 0.4                     # MuJoCo X1 安全步行速度上限
+      vx_min: -0.1
+      vy_max: 0.0
+      wz_max: 0.4                     # 严格限制转速，人形机器人稳定上限；>0.4易步态失稳
+      iteration_count: 1
+      prune_distance: 0.8
+      transform_tolerance: 0.5        # 增大(原0.1), 适配低RTF下TF延迟
+      temperature: 0.3               # 降低探索随机性，提高路径跟随精度
+      gamma: 0.015
+      motion_model: "DiffDrive"
+
+      visualize: true
+
+      # 评分标准 — 不用 ObstacleCritic(有bug), 用 CostCritic 替代
+      critics: [
+        "ConstraintCritic",
+        "GoalCritic",
+        "GoalAngleCritic",
+        "PathAlignCritic",
+        "PathAngleCritic",
+        "PathFollowCritic",
+        "PreferForwardCritic",
+        "CostCritic"
+      ]
+
+      ConstraintCritic:
+        enabled: true
+        cost_power: 1
+        cost_weight: 4.0
+      GoalCritic:
+        enabled: true
+        cost_weight: 5.0
+        cost_power: 1
+        threshold_to_consider: 1.4
+      GoalAngleCritic:
+        enabled: true
+        cost_weight: 3.0
+        cost_power: 1
+        threshold_to_consider: 0.5
+      PathAlignCritic:
+        enabled: true
+        cost_weight: 14.0
+        cost_power: 1
+        threshold_to_consider: 0.5
+        offset_from_furthest: 10
+        use_path_orientations: false
+      PathAngleCritic:
+        enabled: true
+        cost_weight: 3.5            # 引导转向方向与路径前进方向一致，防止选错转向 3.0
+        cost_power: 1
+        offset_from_furthest: 4
+        threshold_to_consider: 0.5
+        max_angle_to_furthest: 0.7  # ~40°：提前介入，50°偏差即触发纠偏，防止斜角进入窄通道 0.7
+      PathFollowCritic:
+        enabled: true
+        cost_weight: 5.0
+        cost_power: 1
+        offset_from_furthest: 5
+        threshold_to_consider: 1.4
+      PreferForwardCritic:
+        enabled: true
+        cost_weight: 2.0             # 8.0 → 2.0：Shim 已处理初始旋转，无需过强限制
+        cost_power: 1
+        threshold_to_consider: 0.5
+      CostCritic:
+        enabled: true
+        cost_power: 1
+        cost_weight: 3.5
+        critical_cost: 300.0
+        collision_cost: 1000000.0
+        consider_footprint: false
+        near_goal_distance: 0.5
+
+# ==================== 局部代价地图 ====================
+# VoxelLayer 直接消费 FastLIO2 3D 点云, 保留高度信息
+local_costmap:
+  local_costmap:
+    ros__parameters:
+      update_frequency: 5.0
+      publish_frequency: 2.0
+      global_frame: odom
+      robot_base_frame: base_link
+      use_sim_time: True
+      rolling_window: true
+      width: 4
+      height: 4
+      resolution: 0.05
+      robot_radius: 0.25
+      transform_tolerance: 0.5   # 允许TF时间戳偏差，防止点云被丢弃
+
+      plugins: ["voxel_layer", "denoise_layer", "inflation_layer"]
+
+      # 3D 体素层: 订阅 FastLIO2 去畸变体系点云
+      voxel_layer:
+        plugin: "nav2_costmap_2d::VoxelLayer"
+        enabled: True
+        publish_voxel_map: True        # 调试时开启, RViz 中可看 3D 体素
+        origin_z: -1.4                 # MuJoCo: lidar在odom Z=0, base_link≈-0.45m, 地面≈-1.15~-1.06(跨boot,出生沉降差)（§七补析勘误，旧注释-1.25有误）
+        z_resolution: 0.1
+        z_voxels: 16                   # 16层×0.1m=1.6m覆盖[-1.4,+0.2]：VoxelGrid硬上限16层（voxel_grid.hpp:72，>16位运算越界，真机10-10教训）；标记带[-0.9,+0.2]界内、传感器odom z=0界内
+        max_obstacle_height: 0.2       # 0.2m(odom) ≈ 地面(-1.15m)+1.35m 障碍物顶部：局部带覆盖机器人全身相关高度
+        min_obstacle_height: -0.9      # P2盐渍修正(10-24)：odom地板跨boot实测-1.15~-1.06，坏boot(-1.06)下旧-1.1让地板入带4cm、grazing噪声2~3层可压穿threshold 2（用户RViz实测local也盐渍）——抬到-0.9=最坏地板噪声顶(~-0.96)之上，threshold 2(≥3层) 保留作第二道防线
+        mark_threshold: 2              # 数 z 层数且 off-by-one：2→需≥3层(0.3m垂直跨度)才 LETHAL——兼作地面噪声纵深防御（见 min_obstacle_height 注释）
+        unknown_threshold: 15
+        combination_method: 1          # 1=Max（只抬不降、单周期合并语义），非 overwrite——历史注释有误（Humble costmap_layer.cpp:124-132，10-13 已核）；local 无 static 层，1/0 输出等价
+        # 标记和清除分离：防止盲区内 raytrace 清除已标记的近距离障碍体素
+        # cloud_mark : 仅标记，从 0.3m 起（Mid360 物理盲区边界）
+        # cloud_clear: 仅清除，从 1.2m 起（机器人贴近障碍时不清除体素，防止"遗忘"）
+        observation_sources: cloud_mark cloud_clear
+        cloud_mark:
+          topic: /cloud_registered_body
+          data_type: "PointCloud2"
+          max_obstacle_height: 0.2
+          min_obstacle_height: -0.9     # 与层级同步（P2盐渍修正：排地板噪声）
+          clearing: False
+          marking: True
+          obstacle_max_range: 5.0
+          obstacle_min_range: 0.3
+        cloud_clear:
+          topic: /cloud_registered_body
+          data_type: "PointCloud2"
+          max_obstacle_height: 0.2
+          min_obstacle_height: -1.4     # 不随 mark 抬、且取窗底：地板回波(-1.25~-0.9 跨boot+grazing展宽)全部入清除带——好boot(-1.15)主桶[−1.25,−1.1]若被-1.1切掉会失去大半清除射线（人走黑块不清回归）；地板只作射线终点不标记（clearing-only），无盐渍风险（拆标/清双源语义，镜像 global cloud_clear 含地板）
+          clearing: True
+          marking: False
+          raytrace_max_range: 6.0
+          raytrace_min_range: 1.2     # 仅在 1.2m 以外执行清除，盲区内不清除
+
+      denoise_layer:
+        plugin: "nav2_costmap_2d::DenoiseLayer"
+        enabled: true
+        minimal_group_size: 3          # 默认值
+        group_connectivity_type: 8     # 默认值，推荐
+
+      inflation_layer:
+        plugin: "nav2_costmap_2d::InflationLayer"
+        cost_scaling_factor: 4.0      # 10.0 → 4.0：降低梯度陡峭度，防止MPPI在狭窄通道产生高频振荡wz指令导致摔倒
+        inflation_radius: 0.7         # 0.6 → 0.7：增大膨胀半径，使机器人远离高障碍物盲区边缘
+
+# ==================== 全局代价地图 ====================
+global_costmap:
+  global_costmap:
+    ros__parameters:
+      update_frequency: 1.0
+      publish_frequency: 0.5
+      global_frame: map
+      robot_base_frame: base_link
+      use_sim_time: True
+      robot_radius: 0.25
+      resolution: 0.05
+      track_unknown_space: false
+      transform_tolerance: 0.5   # 允许TF时间戳偏差，防止点云被丢弃
+
+      plugins: ["static_layer", "voxel_layer", "denoise_layer", "inflation_layer"]
+
+      # 静态地图层 (mujoco.yaml: FAST_LIO2 建图后用 octomap/pcd2pgm 转换)
+      static_layer:
+        plugin: "nav2_costmap_2d::StaticLayer"
+        map_subscribe_transient_local: True
+
+      # 3D 体素层: 实时障碍物检测，使全局规划器感知动态障碍物，避免规划穿越已被堵住的通道
+      voxel_layer:
+        plugin: "nav2_costmap_2d::VoxelLayer"
+        enabled: True
+        publish_voxel_map: False
+        origin_z: -0.45                # P2修正：体素窗[−0.45,+1.15]盖住标记带[0.1,+0.9]+clear带[−0.45,+1.0]（map系，传感器≈+0.86~+1.06在窗内=体素13~15<16、表观地板-0.31~0.0在窗底，16层才够盖）
+        z_resolution: 0.1
+        z_voxels: 16                   # 16层×0.1m=1.6m覆盖[-0.45,+1.15]：VoxelGrid硬上限16层（>16无效，真机10-10教训）
+        max_obstacle_height: 0.9       # P2修正：+0.2→+0.9=离地~1.21>雷达1.15（复刻真机「带上缘>雷达」一致性，消d<0.5m近场盲区=贴墙假自由根因）
+        min_obstacle_height: 0.1       # P2盐渍修正(10-24实测)：pcd烙定地板≈-0.2(map系)而表观地板=烙定+ICP z误差E、实测E∈[-0.02,+0.20]（10-23 t_z 0.837/10-24 1.061，FPFH全局搜索不吃seed平移、逐boot抽签）→坏boot表观地板≈0.0，旧-0.2=地板整带入mark(threshold 0无纵深防线=盐渍)。+0.1容忍E≤+0.2(含两次实测)；E>+0.2残余风险由Phase 0门禁实测t_z把关；根治=锐利地板重建图另行立项
+        mark_threshold: 0          # 3→0（P2配套①）：mark_threshold 数 z 层数且 off-by-one（N→需≥N+1层才 LETHAL，10-13 源码终验），3=需 0.4m 垂直跨度——桌面/箱顶单层平面在任何 ≥1 阈值下都标不了（真机 global 同款 0）；地面由 min 带挡（0.1=最坏表观地板0.0+0.1余量）、孤立噪点由 denoise_layer 兜底
+        unknown_threshold: 15
+        combination_method: 1      # 1=Max（只抬不降、单周期合并），非 overwrite——保住 static 墙（09-10 穿墙实测=Overwrite(0) 用层内 FREE 擦 static；Humble costmap_layer.cpp:124-132，10-13 已核）
+        observation_sources: cloud_mark cloud_clear   # P2配套②：拆标/清双源（镜像真机 02d407e「宽带清+窄带标」）。ObservationBuffer 按源自己的 z 带过滤入队点云（observation_buffer.cpp:143-144）——单源抬 min 会把地面回波整批踢出清除引擎→「人走黑块不清」回归
+        cloud_mark:
+          topic: /cloud_registered_body
+          data_type: "PointCloud2"
+          max_obstacle_height: 0.9     # 与体素层标记带同步（源级过滤覆盖层默认）
+          min_obstacle_height: 0.1     # 与层级同步（P2盐渍修正：表观地板最坏0.0+0.1余量）
+          clearing: False              # 仅标记
+          marking: True
+          obstacle_max_range: 8.0
+          obstacle_min_range: 0.3      # Mid360 物理盲区边界（与 local cloud_mark 同款）
+        cloud_clear:
+          topic: /cloud_registered_body
+          data_type: "PointCloud2"
+          max_obstacle_height: 1.0     # 盖过 mark 带上缘（窗顶 +1.15 内、端点体素 14<16）
+          min_obstacle_height: -0.45   # 含表观地板（-0.31~0.0 跨boot随ICP z漂移，始终在带内）：地面回波是清除射线主力
+          clearing: True               # 仅清除
+          marking: False
+          raytrace_max_range: 10.0
+          raytrace_min_range: 0.8      # 防止近距离射线清除墙体体素引发重规划恶性循环
+
+      denoise_layer:
+        plugin: "nav2_costmap_2d::DenoiseLayer"
+        enabled: true
+        minimal_group_size: 3
+        group_connectivity_type: 8
+
+      inflation_layer:
+        plugin: "nav2_costmap_2d::InflationLayer"
+        cost_scaling_factor: 3.0
+        inflation_radius: 0.7        # 0.55 → 0.7：与局部地图(0.7)对齐，减少全局/局部规划分裂
+
+# --- 地图服务器 ---
+map_server:
+  ros__parameters:
+    use_sim_time: True
+    yaml_filename: "mujoco_lab.yaml"         # FAST_LIO2 建图后转换的 2D 栅格地图
+
+# --- 全局规划器 ---
+planner_server:
+  ros__parameters:
+    use_sim_time: True
+    planner_plugins: ["GridBased"]
+    GridBased:
+      plugin: "nav2_navfn_planner/NavfnPlanner"
+      tolerance: 0.5
+      use_astar: True
+      allow_unknown: true
+
+# --- Lifecycle Manager (缩短 bond 超时，加速 Ctrl+C 关闭) ---
+lifecycle_manager_navigation:
+  ros__parameters:
+    use_sim_time: True
+    autostart: True
+    bond_timeout: 2.0        # 默认 4.0s，缩短为 2s，避免 Ctrl+C 卡住
+
+lifecycle_manager_localization:
+  ros__parameters:
+    use_sim_time: True
+    autostart: True
+    bond_timeout: 2.0
