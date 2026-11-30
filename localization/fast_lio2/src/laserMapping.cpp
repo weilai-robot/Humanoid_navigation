@@ -592,6 +592,14 @@ void publish_map(rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr pub
     }
     *pcl_wait_pub += *laserCloudWorld;
 
+    // 2026-11-29 飘飞修复(修B): 无订阅者时跳过整桶拷贝+整段发送。
+    // 根因: /Laser_map 消息随本桶无界累积(81KB/s→436MB 门槛), 巨包积压→executor 饿死
+    // →IMU/雷达断流→跳崩发散(km级)。守卫只跳过昂贵的 toROSMsg+publish 两步,
+    // 累积照常保留 —— /map_save 服务(save_to_pcd)的唯一数据源就是本桶, 建图存图不受影响;
+    // 中途打开 RViz 下个 1s 周期自动恢复发布(可见全部已建地图)。
+    if (pubLaserCloudMap->get_subscription_count() == 0)
+        return;
+
     sensor_msgs::msg::PointCloud2 laserCloudmsg;
     pcl::toROSMsg(*pcl_wait_pub, laserCloudmsg);
     // laserCloudmsg.header.stamp = ros::Time().fromSec(lidar_end_time);

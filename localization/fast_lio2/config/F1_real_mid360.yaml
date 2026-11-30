@@ -16,7 +16,7 @@
         filter_size_surf: 0.2
         filter_size_map: 0.3
         cube_side_length: 30.0
-        runtime_pos_log_enable: true
+        runtime_pos_log_enable: false  # 2026-11-29 飘飞修复(修C): 每帧日志文件真机白吃IO, 关闭
         # 仅建图保存路径；导航定位用 open3d_loc 的 path_map，勿与此混淆
         map_file_path: "./f1_x1_real_map.pcd"
 
@@ -52,7 +52,7 @@
         publish:
             path_en: true
             effect_map_en: false
-            map_en: true
+            map_en: false               # 2026-11-29 飘飞修复(修A): /Laser_map 全仓无程序订阅者且本模式不存图, 关闭零损失
             scan_publish_en: true
             dense_publish_en: true
             scan_bodyframe_pub_en: true
