@@ -24,7 +24,7 @@
         filter_size_surf: 0.2
         filter_size_map: 0.3
         cube_side_length: 30.0
-        runtime_pos_log_enable: true
+        runtime_pos_log_enable: false  # 2026-11-29 飘飞修复(修C): 每帧日志文件真机白吃IO, 关闭
         # 仅建图保存路径；导航定位用 open3d_loc 的 path_map，勿与此混淆
         map_file_path: "/home/hmj/humanoid_ws/maps/3D/robot_lab_mapping.pcd"
 
