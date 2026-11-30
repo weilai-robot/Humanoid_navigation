@@ -16,10 +16,27 @@
 #   stall_* — 停走/脱节窗口：主导轴 |响应| < 0.3×|命令| 持续 ≥1.5s 的窗口
 #     （回答「nav2 发近零命令 vs 小脑收非零不执行」二选一）
 #
+# v2 指纹（2026-11-30，T2：按指纹自动认故障，sim/real 同口径）：
+#   silent_* — 零令窗：活跃段（首/末有效命令间）内断供 ≥1s 的窗口
+#     （no-start 签名=全程无有效命令 active_span_s=0；P6 家族①起火点=停后零令窗）
+#   path_odom_m/path_ref_m/worm_* — 双源蠕漂：odom 路径 vs 参照路径背离
+#     （no-start 实测 GT 0.13m vs odom 2.2m；P6 慢性蠕倒同族；real 无 GT 退化
+#     为 map(amcl) vs odom 对照）
+#   z_drop/tilt/fall_flag/post_stop_surge — 摔倒签名：z 落差+倾角偏差
+#     （GT 优先，无 GT 用 /Odometry；家族① lunge=停后无令前冲 1.79m/s；
+#     老 record 配置缺 /tf//Odometry 时主时间线退化为 GT）
+#   tf_*_age_ms — TF 时戳滞后（bag 收到时刻−header 时戳；时钟域不一致标 suspect）
+#   金标准回归（2026-11-30，34 包全分得开，零调参）：
+#     21 到达 worm_ratio 0.93–1.07 silent_n=0；3 no-start worm 17–19 + 全程零令；
+#     4 摔倒 z_drop 0.54 tilt 99–107°（fall_v3/4/5 + crash1，急/慢熔断都中）；
+#     5 站立/未摔干净不误报；真机打圈包 path 15.7m wz_sat 46% 指纹可见
+#
 # 用法:
 #   python3 bag_analyze.py BAG [BAG ...] [--goal X Y YAW]
 #       [--xy-tol 0.5] [--yaw-tol 0.5] [--wz-sat 0.35]
 #       [--exec-ratio 0.3] [--stall-min-dur 1.5]
+#       [--silent-min-dur 1.0] [--z-drop 0.15] [--tilt-deg 25]
+#       [--surge-min-v 0.5] [--surge-window 1.5]
 #       [--csv out.csv] [--json out.json] [--dump-timeline out_dir]
 #   BAG = .db3 文件，或 rosbag2 目录（含 .db3，支持多分片）
 #   --dump-timeline 接目录名，每个 bag 写 <bag名>_timeline.csv 进去
@@ -95,12 +112,13 @@ def dec_tf(data):
     c = CDR(data)
     out = []
     for _ in range(c.u32()):
-        c.u32(); c.u32()  # stamp（用 bag 录制时钟，不用 header 时钟——两者可能差一整个会话）
+        sec, nsec = c.u32(), c.u32()  # header.stamp（时间线用 bag 时钟；v2 TF 滞后用时戳）
         parent = c.s()
         child = c.s()
         tx, ty, tz = c.f64(), c.f64(), c.f64()
         qx, qy, qz, qw = c.f64(), c.f64(), c.f64(), c.f64()
-        out.append((parent, child, tx, ty, yaw_from_q(qx, qy, qz, qw)))
+        out.append((parent, child, tx, ty, yaw_from_q(qx, qy, qz, qw),
+                    sec + nsec * 1e-9))
     return out
 
 
@@ -109,15 +127,16 @@ def dec_odom(data):
     c.u32(); c.u32()  # stamp
     frame = c.s()
     c.s()  # child_frame_id
-    px, py = c.f64(), c.f64()
-    c.f64()  # pz
+    px, py, pz = c.f64(), c.f64(), c.f64()
     qx, qy, qz, qw = c.f64(), c.f64(), c.f64(), c.f64()
     c.skip_doubles(36)  # pose covariance
     lvx, lvy = c.f64(), c.f64()
     c.f64()
     avz = c.f64()
     c.f64(); c.f64()
-    return (frame, px, py, yaw_from_q(qx, qy, qz, qw), lvx, lvy, avz)
+    roll = math.atan2(2.0 * (qw * qx + qy * qz), 1.0 - 2.0 * (qx * qx + qy * qy))
+    pitch = math.asin(max(-1.0, min(1.0, 2.0 * (qw * qy - qz * qx))))
+    return (frame, px, py, pz, yaw_from_q(qx, qy, qz, qw), roll, pitch, lvx, lvy, avz)
 
 
 def dec_twist(data, stamped):
@@ -173,6 +192,25 @@ def dec_std(data, typ):
         return None
 
 
+def dec_gt(data):
+    """std_msgs/Float64MultiArray（sim GT：[simt,x,y,z,roll,pitch,yaw,...]）
+    → (x, y, z, yaw, roll, pitch) 或 None。布局同 r2s_chain.parse_gt_text。"""
+    try:
+        c = CDR(data)
+        for _ in range(c.u32()):  # layout.dim
+            c.s()
+            c.u32(); c.u32()
+        c.u32()  # layout.data_offset
+        n = c.u32()
+        if n < 7:
+            return None
+        c._align(8)
+        v = struct.unpack_from("<%dd" % n, c.d, c.pos)
+        return (v[1], v[2], v[3], v[6], v[4], v[5])
+    except Exception:
+        return None
+
+
 # ---------------- bag 读取 ----------------
 
 WANTED = ("/tf", "/tf_static", "/cmd_vel", "/cmd_vel_limiter", "/plan",
@@ -182,6 +220,8 @@ WANTED = ("/tf", "/tf_static", "/cmd_vel", "/cmd_vel_limiter", "/plan",
 def is_wanted(name, typ):
     if name in WANTED:
         return True
+    if "ground_truth" in name:
+        return True  # sim GT（Float64MultiArray）或任何 GT 话题
     if typ.endswith("msg/Odometry") or typ.endswith("/Odometry"):
         return True
     if name.endswith("/_action/status"):
@@ -217,9 +257,9 @@ def build_timeline(msgs):
     """优先 /tf 组合 map→base；无 map→odom 则退 /odom 或 odom→base（odom 系）。"""
     tfs = [(t, dec_tf(b)) for t, b in msgs.get("/tf", ([], []))[1]]
     mo = [(t, x, y, yaw) for t, trs in tfs
-          for p, c, x, y, yaw in trs if p == "map" and c == "odom"]
+          for p, c, x, y, yaw, _st in trs if p == "map" and c == "odom"]
     ob = [(t, x, y, yaw) for t, trs in tfs
-          for p, c, x, y, yaw in trs
+          for p, c, x, y, yaw, _st in trs
           if p == "odom" and c in ("base_footprint", "base_link")]
 
     if mo and ob:
@@ -238,15 +278,59 @@ def build_timeline(msgs):
 
     for name in ("/odom", "/Odometry"):
         if name in msgs and msgs[name][1]:
-            return [(t, p[1], p[2], p[3]) for t, p in
+            return [(t, p[1], p[2], p[4]) for t, p in
                     ((t, dec_odom(b)) for t, b in msgs[name][1])], "odom"
     if ob:
         return [(t, x, y, yaw) for t, x, y, yaw in ob], "odom(tf)"
     # fastlio 裸包：camera_init→body 也是一条可用轨迹（建图/录包验证用）
     fb = [(t, x, y, yaw) for t, trs in tfs
-          for p, c, x, y, yaw in trs if p == "camera_init" and c == "body"]
+          for p, c, x, y, yaw, _st in trs if p == "camera_init" and c == "body"]
     if fb:
         return fb, "camera_init(fastlio)"
+    return [], None
+
+
+def build_odom_timeline(msgs):
+    """纯 odom 源时间线（v2 蠕漂对照）：odom→base tf 优先，退 /odom /Odometry，
+    再退 camera_init→body（fastlio 裸包）。"""
+    tfs = [(t, dec_tf(b)) for t, b in msgs.get("/tf", ([], []))[1]]
+    ob = [(t, x, y, yaw) for t, trs in tfs
+          for p, c, x, y, yaw, _st in trs
+          if p == "odom" and c in ("base_footprint", "base_link")]
+    if ob:
+        return ob, "odom(tf)"
+    for name in ("/odom", "/Odometry"):
+        if name in msgs and msgs[name][1]:
+            return [(t, p[1], p[2], p[4]) for t, p in
+                    ((t, dec_odom(b)) for t, b in msgs[name][1])], "odom"
+    fb = [(t, x, y, yaw) for t, trs in tfs
+          for p, c, x, y, yaw, _st in trs if p == "camera_init" and c == "body"]
+    if fb:
+        return fb, "camera_init(fastlio)"
+    return [], None
+
+
+def build_gt_timeline(msgs):
+    """GT 时间线（v2 蠕漂/摔倒真值）：任意 *ground_truth* 话题。
+    sim /mujoco/ground_truth=Float64MultiArray [simt,x,y,z,roll,pitch,yaw,...]，
+    也兼容 Odometry 型 GT。~1kHz 高频，均匀抽稀到 ~3000 点。
+    条目 (t, x, y, yaw, z, roll, pitch)。"""
+    for name, (typ, arr) in msgs.items():
+        if "ground_truth" not in name or not arr:
+            continue
+        sub = arr[::max(1, len(arr) // 3000)]
+        if "Float64MultiArray" in typ:
+            tl = []
+            for t, b in sub:
+                g = dec_gt(b)
+                if g:
+                    tl.append((t, g[0], g[1], g[3], g[2], g[4], g[5]))
+            if tl:
+                return tl, name
+            continue
+        if typ.endswith("msg/Odometry") or typ.endswith("/Odometry"):
+            return [(t, p[1], p[2], p[4], p[3], p[5], p[6]) for t, p in
+                    ((t, dec_odom(b)) for t, b in sub)], name
     return [], None
 
 
@@ -272,7 +356,8 @@ def smooth_xy(tl, win_s):
     ts = [e[0] for e in tl]
     half = win_s / 2.0
     out = []
-    for i, (t, x, y, yaw) in enumerate(tl):
+    for i, e in enumerate(tl):
+        t, yaw = e[0], e[3]
         j = i
         while j > 0 and t - ts[j] < half:
             j -= 1
@@ -281,8 +366,8 @@ def smooth_xy(tl, win_s):
             k += 1
         seg = tl[j:k + 1]
         n = len(seg)
-        out.append((t, sum(e[1] for e in seg) / n,
-                    sum(e[2] for e in seg) / n, yaw))
+        out.append((t, sum(s[1] for s in seg) / n,
+                    sum(s[2] for s in seg) / n, yaw))
     return out
 
 
@@ -389,6 +474,134 @@ def stall_windows(cv_seq, vel_seq, r, args):
         for w in wins[:8]]
 
 
+# ---------------- v2：指纹（T2，2026-11-30，sim/real 同口径） ----------------
+
+V2_EPS = 0.05       # 有效命令阈值：|分量|>此值算「动令」（滤零抖动）
+SURGE_SKIP_S = 0.3  # 停令后跳过段：减速尾不算前冲；P6 lunge 峰值在停后 +0.6s
+
+
+def _median(v):
+    s = sorted(v)
+    n = len(s)
+    return s[n // 2] if n % 2 else 0.5 * (s[n // 2 - 1] + s[n // 2])
+
+
+def cmd_silence(cv_seq, t0, t_end, r, args, cmd_topic_seen):
+    """零令窗：活跃段（首/末有效命令间）断供 ≥silent_min_dur 的窗口。
+    no-start 签名=全程无有效命令（active_span_s=0）；P6 家族①起火点=停后零令窗
+    （尾段静默单列 tail_silent_s，不算窗）。"""
+    act = [s for s in cv_seq
+           if max(abs(s[1]), abs(s[2]), abs(s[3])) > V2_EPS]
+    if not act:
+        if cmd_topic_seen:
+            r["active_span_s"] = 0.0
+            r["zero_cmd_whole"] = True
+            r["notes"].append("全程无有效命令（active_span_s=0）——no-start/零令形态")
+        else:
+            r["notes"].append("bag 未录 cmd_vel 话题，零令指纹不可判（宁缺勿错）")
+        return
+    t_first, t_last = act[0][0], act[-1][0]
+    span = t_last - t_first
+    r["active_span_s"] = round(span, 1)
+    r["pre_active_s"] = round(max(t_first - t0, 0.0), 1)
+    r["tail_silent_s"] = round(max(t_end - t_last, 0.0), 1)
+    wins = [(a[0], b[0] - a[0]) for a, b in zip(act, act[1:])
+            if b[0] - a[0] >= args.silent_min_dur]
+    silent_s = sum(w[1] for w in wins)
+    r["silent_n"] = len(wins)
+    r["silent_total_s"] = round(silent_s, 1)
+    r["silent_frac"] = round(silent_s / span, 3) if span > 0 else None
+    r["silent_max_s"] = round(max((w[1] for w in wins), default=0.0), 1)
+    r["silent_windows"] = [
+        {"t_rel_s": round(w[0] - t0, 1), "dur_s": round(w[1], 1)}
+        for w in wins[:8]]
+
+
+def worm_drift(tl_odom, tl_ref, r):
+    """双源蠕漂：odom 路径 vs 参照路径（GT；real 无 GT 时=map/amcl，caller 标注）。
+    no-start 实测 GT 0.13m vs odom 2.2m（ratio≈17）；到达试次 ratio≈1。"""
+    if not tl_odom or not tl_ref:
+        return
+    po = path_len(smooth_xy(tl_odom, 0.4))
+    pr = path_len(smooth_xy(tl_ref, 0.4))
+    r["path_odom_m"] = round(po, 2)
+    r["path_ref_m"] = round(pr, 2)
+    r["worm_extra_m"] = round(po - pr, 2)
+    r["worm_ratio"] = round(po / max(pr, 0.10), 2)
+
+
+def fall_signature(tl_gt, msgs, vel_seq, cv_seq, r, args):
+    """摔倒签名：z 落差 + 倾角偏差（GT 优先，无 GT 用 /Odometry）；
+    家族① lunge=停后无令前冲（P6 实测停后 0.6s 峰 1.79m/s）→ post_stop_surge_*。"""
+    src, src_name = tl_gt, "gt"
+    if not src:
+        for name in ("/Odometry", "/odom"):
+            if name in msgs and msgs[name][1]:
+                sub = msgs[name][1][::max(1, len(msgs[name][1]) // 3000)]
+                src = [(t, p[1], p[2], p[4], p[3], p[5], p[6]) for t, p in
+                       ((t, dec_odom(b)) for t, b in sub)]
+                src_name = name
+                break
+    if src:
+        r["fall_src"] = src_name
+    if src and len(src) >= 10:
+        t0s = src[0][0]
+        head = [e for e in src if e[0] - t0s <= 5.0] or src[:3]
+        bz = _median([e[4] for e in head])
+        br = _median([e[5] for e in head])
+        bp = _median([e[6] for e in head])
+        z_drop, z_t, tilt = 0.0, None, 0.0
+        for e in src:
+            if bz - e[4] > z_drop:
+                z_drop, z_t = bz - e[4], e[0]
+            tilt = max(tilt, math.hypot(wrap(e[5] - br), wrap(e[6] - bp)))
+        r["z_drop_m"] = round(z_drop, 3)
+        if z_t is not None and z_drop > args.z_drop:
+            r["z_drop_t_rel_s"] = round(z_t - t0s, 1)
+        r["tilt_max_deg"] = round(math.degrees(tilt), 1)
+        if z_drop > args.z_drop or math.degrees(tilt) > args.tilt_deg:
+            r["fall_flag"] = True
+            r["notes"].append(
+                f"摔倒签名命中：z_drop={z_drop:.2f}m tilt={math.degrees(tilt):.0f}°")
+    act = [s[0] for s in cv_seq
+           if max(abs(s[1]), abs(s[2]), abs(s[3])) > V2_EPS]
+    if act and vel_seq:
+        t_stop = act[-1]
+        tail = [v for v in vel_seq
+                if t_stop + SURGE_SKIP_S <= v[0] <= t_stop + args.surge_window]
+        if tail:
+            vpk, vt = max((math.hypot(v[1], v[2]), v[0]) for v in tail)
+            if vpk >= args.surge_min_v:
+                r["post_stop_surge_v"] = round(vpk, 2)
+                r["surge_delay_s"] = round(vt - t_stop, 1)
+
+
+def tf_lag(msgs, r):
+    """TF 时戳滞后：bag 收到时刻 − header 时戳（ms）。正常几 ms~几百 ms；
+    大负/大正=时钟域不一致（sim time 混录），仅旁证不判死。"""
+    ages = {}
+    for t, b in msgs.get("/tf", ([], []))[1]:
+        for p, c, _x, _y, _yaw, st in dec_tf(b):
+            if p == "map" and c == "odom":
+                tag = "map_odom"
+            elif p == "odom" and c.startswith("base"):
+                tag = "odom_base"
+            else:
+                continue
+            ages.setdefault(tag, []).append((t - st) * 1000.0)
+    for tag, a in sorted(ages.items()):
+        if len(a) < 10:
+            continue
+        a.sort()
+        p50 = a[len(a) // 2]
+        p95 = a[min(len(a) - 1, int(len(a) * 0.95))]
+        r[f"tf_{tag}_age_ms_p50"] = round(p50, 1)
+        r[f"tf_{tag}_age_ms_p95"] = round(p95, 1)
+        if p50 < -500.0 or p50 > 5000.0:
+            r["notes"].append(
+                f"TF {tag} 时戳滞后异常（p50={p50:.0f}ms）——时钟域不一致（sim time？），仅旁证")
+
+
 # ---------------- 主分析 ----------------
 
 def analyze(bag, args):
@@ -398,8 +611,17 @@ def analyze(bag, args):
     r["frame"] = frame
     r["_tl"] = tl
     if not tl:
-        r["notes"].append("无可用位姿时间线（/tf 或 /odom）")
-        return r
+        # 主时间线兜底：老 record 配置没录 /tf、/Odometry，但录了 GT（p6_ab_post 族）
+        tl_gt0, gt_name0 = build_gt_timeline(msgs)
+        if tl_gt0:
+            tl = [(e[0], e[1], e[2], e[3]) for e in tl_gt0]
+            frame = "gt"
+            r["frame"] = frame
+            r["gt_topic"] = gt_name0
+            r["notes"].append("无 /tf//Odometry，主时间线退化为 GT（%s）" % gt_name0)
+        else:
+            r["notes"].append("无可用位姿时间线（/tf 或 /odom 或 GT）")
+            return r
 
     t0 = tl[0][0]
     r["_t0"] = t0
@@ -445,15 +667,15 @@ def analyze(bag, args):
         if pl > 0.1:
             r["path_ratio"] = round(plen / pl, 2)
 
-    # cmd_vel 统计
+    # cmd_vel 统计（双录时取消息多者：limiter 空挂而 cmd 活时别选错；平手留 limiter）
     cv, cv_name, cv_stamped = None, None, False
-    for name in ("/cmd_vel_limiter", "/cmd_vel"):
-        if name in msgs and msgs[name][1]:
-            cv_stamped = "TwistStamped" in msgs[name][0]
-            cv = [dec_twist(b, cv_stamped) for _, b in msgs[name][1]]
-            cv_name = name
-            r["cmd_vel_topic"] = name
-            break
+    cands = [n for n in ("/cmd_vel_limiter", "/cmd_vel")
+             if n in msgs and msgs[n][1]]
+    if cands:
+        cv_name = max(cands, key=lambda n: (len(msgs[n][1]), n == "/cmd_vel_limiter"))
+        cv_stamped = "TwistStamped" in msgs[cv_name][0]
+        cv = [dec_twist(b, cv_stamped) for _, b in msgs[cv_name][1]]
+        r["cmd_vel_topic"] = cv_name
     if cv:
         wz = [abs(w) for _, _, w in cv]
         r["cmd_n"] = len(cv)
@@ -462,6 +684,7 @@ def analyze(bag, args):
         r["wz_sat_frac"] = round(sum(w > args.wz_sat for w in wz) / len(wz), 3)
 
     # v1：命令-响应对照 + 停走窗口（时间线可用时）
+    cv_seq, vel_seq = [], []
     if cv and cv_name:
         cv_seq = [(t, *dec_twist(b, cv_stamped)) for t, b in msgs[cv_name][1]]
         vel_seq = timeline_vel(tl, s_tl)
@@ -470,6 +693,22 @@ def analyze(bag, args):
             stall_windows(cv_seq, vel_seq, r, args)
         else:
             r["notes"].append("时间线太短，命令-响应对照跳过")
+
+    # v2 指纹（T2）：零令窗 / 双源蠕漂 / 摔倒签名 / TF 滞后，无条件吃（零令包也出指纹）
+    cmd_topic_seen = any(n in msgs for n in ("/cmd_vel", "/cmd_vel_limiter"))
+    cmd_silence(cv_seq, t0, tl[-1][0], r, args, cmd_topic_seen)
+    tl_odom, _odom_tag = build_odom_timeline(msgs)
+    tl_gt, gt_name = build_gt_timeline(msgs)
+    if gt_name:
+        r["gt_topic"] = gt_name
+    if tl_gt:
+        worm_drift(tl_odom, tl_gt, r)
+    elif r.get("frame") == "map" and tl_odom:
+        worm_drift(tl_odom, tl, r)
+        r["worm_ref"] = "map(amcl)"
+        r["notes"].append("无 GT，蠕漂参照退化 map(amcl) vs odom")
+    fall_signature(tl_gt, msgs, vel_seq, cv_seq, r, args)
+    tf_lag(msgs, r)
 
     # mode 事件（P0：stand 先于 cmd_vel 归零）
     for name in ("/stand_mode", "/walk_mode"):
@@ -495,6 +734,16 @@ def main():
                     help="脱节判定阈值：主导轴 |响应|/|命令| 低于它计脱节")
     ap.add_argument("--stall-min-dur", type=float, default=1.5,
                     help="脱节窗口最短时长（秒），滤瞬时抖动")
+    ap.add_argument("--silent-min-dur", type=float, default=1.0,
+                    help="零令窗最短断供时长（秒）")
+    ap.add_argument("--z-drop", type=float, default=0.15,
+                    help="摔倒签名 z 落差阈值（米）")
+    ap.add_argument("--tilt-deg", type=float, default=25.0,
+                    help="摔倒签名倾角偏差阈值（度）")
+    ap.add_argument("--surge-min-v", type=float, default=0.5,
+                    help="停后前冲速度阈值（m/s）")
+    ap.add_argument("--surge-window", type=float, default=1.5,
+                    help="停后前冲观测窗（秒）")
     ap.add_argument("--smooth-s", type=float, default=0.4,
                     help="路径低通时间窗（秒，步频侧摆滤除）；0=关闭")
     ap.add_argument("--csv")
