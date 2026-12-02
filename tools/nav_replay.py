@@ -615,8 +615,11 @@ def judge(out):
         return (f"NOT_REPRODUCED — 回放全程零 cmd（{status}），与源不同源"
                 f"（零令竞态家族特征；对照 no-start/goalclient 语境）")
     if out.get("bag_eof"):
-        return (f"INCONCLUSIVE — 回放被 bag EOF 截断（{status}）→ 回放比源慢，"
-                f"须更长窗口/更早锚点重跑")
+        if src_rc == 1:
+            return ("INCONCLUSIVE — 源 rc=1（操作员取消），回放无操作员 → bag 末尾截断属预期，"
+                    "取消决策本身不可回放")
+        return (f"INCONCLUSIVE — 回放被 bag EOF 截断（{status}）→ 源包在 outcome 前结束"
+                f"（短窗/录制截断），outcome 无法对齐；若回放确比源慢可加长窗口重跑")
     if src_rc == 0:
         if status == "SUCCEEDED":
             return f"REPRODUCED(到达) — 源 rc=0 且回放 SUCCEEDED；{fp}"
