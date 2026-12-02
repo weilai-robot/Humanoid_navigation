@@ -30,9 +30,25 @@
   ⚠ 内层 FollowPathGate 耐心 5×Wait(1s)+6 检查 ≈5.3s 为 C1 评审定参，
      本文件不动（调它须与外层 retries、90s backstop 三处联算，见
      nav_no_spin_w_replanning.xml 头注释互指）。
-  节点清单与 nav_no_spin_w_replanning.xml 完全一致（Sequence/Wait/
-  ClearEntireCostmap/GoalUpdated 均为树内已有类型），无新节点加载风险；
-  P-0 式树加载冒烟留待 A/B 准备轮。
+  ⚠ A 变体（2026-12-02 窗口化，分支 nav/gate-window）：原门控对整条
+     剩余路径做 IsPathValid，远端(>1.5m)变化也会 trip；而 1Hz 重规划
+     多数情况下已能绕开，这一停是多余的。现改为 TruncatePathLocal 把
+     {path} 截成「机器人最近点起向前 1.5m」的 {gate_path}，门控只看该
+     窗口；FollowPath 仍吃全路径（on_wait_for_result 运行中换径，无需
+     额外重规划触发）。1.5m 依据：仿真 max_decel=0.1 → 0.44m/s 刹停
+     0.96m + ≤1s 检测/重规划 ≈0.44m ≈1.4m；真机 max_decel=0.5 →
+     0.19m，余量充足。完全堵死不因此受益：无路时由 ComputePathToPose
+     失败 → PipelineSequence FAILURE → halt FollowPath 停车，非门控。
+  ⚠ TruncatePathLocal 是 Humble 默认插件表已含节点（bt-navigator
+     1.1.20 源码 plugin_lib_names 在案，/opt/ros/humble/lib 的 .so 在
+     案），无需覆写；查 TF 失败时返回 FAILURE（等效 trip），与
+     is_path_valid 共用 blackboard tf_buffer（navigator.hpp:175 注入）
+     与 0.2s 容差，风险同量级；树加载冒烟已过（dummy action/service +
+     bt_navigator activate → active，2026-12-02）。
+  ⚠ 滞回（连续 N 次 invalid 才 trip）本变体未实现：纯 XML 无计数器
+     节点，且每延 1s 多走 0.2–0.4m；待窗口版实测残余贴线 trip 再定。
+  节点清单除新增 TruncatePathLocal 外与 nav_no_spin_w_replanning.xml
+  同构（Sequence/Wait/ClearEntireCostmap/GoalUpdated 均为树内已有类型）。
 -->
 <root main_tree_to_execute="MainTree">
   <BehaviorTree ID="MainTree">
@@ -50,7 +66,12 @@
         <RecoveryNode number_of_retries="5" name="FollowPathGate">
           <PipelineSequence name="PathGateAndFollowPath">
             <RateController hz="1.0">
-              <IsPathValid path="{path}"/>
+              <Sequence name="GateNearWindow">
+                <TruncatePathLocal input_path="{path}" output_path="{gate_path}"
+                                   distance_forward="1.5" distance_backward="0.0"
+                                   robot_frame="base_link" transform_tolerance="0.2"/>
+                <IsPathValid path="{gate_path}"/>
+              </Sequence>
             </RateController>
             <FollowPath path="{path}" controller_id="FollowPath"/>
           </PipelineSequence>
