@@ -164,10 +164,12 @@ def parse_goal_str(goal_str):
 
 # ---------------- nav2 侧 ----------------
 
-def make_params_replay(out_dir):
+def make_params_replay(out_dir, src_path=None):
     """派生 params：唯一改动=bt_xml 的 $(find-pkg-share humanoid_sim) → worktree 绝对路径
-    （WSL 无 humanoid_sim 安装环境；BT 文件本身与真机同仓同文件，零内容改动）。"""
-    src = DEFAULT_PARAMS.read_text()
+    （WSL 无 humanoid_sim 安装环境；BT 文件本身与真机同仓同文件，零内容改动）。
+    src_path 用于参数 A/B：同一轨迹、只换 critic 参数（如 GoalAngle 0.5 vs 1.5）。"""
+    src_path = Path(src_path) if src_path else DEFAULT_PARAMS
+    src = src_path.read_text()
 
     def repl(m):
         target = BT_DIR / m.group(1)
@@ -181,7 +183,7 @@ def make_params_replay(out_dir):
         sys.exit(f"[nav_replay] bt_xml substitution 替换数 {nsub} != 1，人工确认 yaml")
     dst = Path(out_dir) / "params_replay.yaml"
     dst.write_text(
-        f"# nav_replay derived from {DEFAULT_PARAMS}\n"
+        f"# nav_replay derived from {src_path}\n"
         f"# 唯一改动：bt_xml $(find-pkg-share humanoid_sim) → 本仓 worktree 绝对路径（内容零改动）\n"
         + out)
     return dst
@@ -253,7 +255,7 @@ def _spin_until(executor, cond, timeout_wall, what):
     return False
 
 
-def run_replay(trial_dir, goal, out_dir, rate=1.0, no_record=False):
+def run_replay(trial_dir, goal, out_dir, rate=1.0, no_record=False, params_path=None):
     """单试次回放主流程。返回 results dict（并写 out_dir/results.json）。"""
     trial_dir = Path(trial_dir).resolve()
     bag = trial_dir / "bag"
@@ -274,7 +276,7 @@ def run_replay(trial_dir, goal, out_dir, rate=1.0, no_record=False):
         f"锚点 {t_anchor:.2f}s（{'walk_mode' if t_walk is not None else 'cmd_vel'}）"
         f"bag 末尾 {t_end_bag:.1f}s")
 
-    params = make_params_replay(out_dir)
+    params = make_params_replay(out_dir, params_path)
     launch_cmd = ["ros2", "launch", "nav2_bringup", "bringup_launch.py",
                   f"map:={DEFAULT_MAP}", f"params_file:={params}",
                   "use_sim_time:=True", "autostart:=True"]
@@ -291,7 +293,8 @@ def run_replay(trial_dir, goal, out_dir, rate=1.0, no_record=False):
                "goal": {"x": x, "y": y, "yaw_deg": yaw_deg, "timeout_s": goal_timeout},
                "t_anchor_bag": t_anchor, "t_goal_bag": t_goal, "bag_end": t_end_bag,
                "rate": rate, "limits": LIMITS,
-               "config": {"map": str(DEFAULT_MAP), "params_origin": str(DEFAULT_PARAMS),
+               "config": {"map": str(DEFAULT_MAP),
+                          "params_origin": str(Path(params_path) if params_path else DEFAULT_PARAMS),
                           "params_replay": str(params),
                           "bt_xml": str(BT_DIR / "nav_no_spin_w_replanning.xml")}}
     nav2 = record = player = None
@@ -689,7 +692,8 @@ def cmd_run(args):
             continue
         out = t["dir"].parent / f"replay_{t['label']}"
         try:
-            res = run_replay(t["dir"], goal, out, rate=args.rate)
+            res = run_replay(t["dir"], goal, out, rate=args.rate,
+                             params_path=getattr(args, "params", None))
             cmp_ = compare_one(t["dir"], out)
             summary.append({"label": t["label"], "src_rc": t["rc"],
                             "replay_status": res.get("status"),
@@ -726,11 +730,12 @@ def main():
     p.add_argument("--out", help="输出目录，缺省 <trial_dir>_replay/")
     p.add_argument("--rate", type=float, default=1.0, help="回放倍速（默认 1.0）")
     p.add_argument("--no-record", action="store_true", help="不录回放 rosbag（只留结果）")
+    p.add_argument("--params", help="参数 yaml 覆盖（同轨迹参数 A/B 用；缺省本仓 nav2_real.yaml）")
     p.set_defaults(fn=lambda a: run_replay(
         a.trial_dir,
         parse_goal_str(a.goal) if a.goal else _goal_from_trial(a.trial_dir),
         a.out or f"{a.trial_dir.rstrip('/')}_replay",
-        rate=a.rate, no_record=a.no_record))
+        rate=a.rate, no_record=a.no_record, params_path=a.params))
 
     p = sub.add_parser("compare", help="真机 vs 回放对比")
     p.add_argument("trial_dir")
@@ -743,6 +748,7 @@ def main():
     p.add_argument("--rc", help="按 rc 过滤（124=超时打圈腿）")
     p.add_argument("--only", help="按 label 子串过滤（逗号分隔，如 174226,174820）")
     p.add_argument("--rate", type=float, default=1.0)
+    p.add_argument("--params", help="参数 yaml 覆盖（同轨迹参数 A/B 用）")
     p.add_argument("--dry-run", action="store_true", help="只列计划不动手")
     p.set_defaults(fn=cmd_run)
 

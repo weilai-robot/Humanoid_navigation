@@ -21,7 +21,7 @@
 | 工具 | 用途 | 用法 |
 |---|---|---|
 | drift_check.py | 发 NavigateToPose 目标并现场监 odom drift（需栈活着） | `python3 tools/drift_check.py [X Y] [timeout] [--no-goal]` |
-| nav_replay.py | T3 决策层回放：真机 bag 轨迹喂盘上 nav2，对比 `/cmd_vel` 是否复现打圈签名 | `python3 tools/nav_replay.py replay <trial> [--goal ...]`；`run` 批量；`compare` 对照 |
+| nav_replay.py | T3 决策层回放：真机 bag 轨迹喂盘上 nav2，对比 `/cmd_vel` 是否复现打圈签名；`--params` 换参数源做同轨迹 A/B | `python3 tools/nav_replay.py replay <trial> [--goal ...] [--params <yaml>]`；`run` 批量；`compare` 对照 |
 
 三机可得：本仓 dual remote（origin github + gitlab），81/minipc `git pull` 即用；真机侧离线分析无需 F1 集成仓同步。
 
