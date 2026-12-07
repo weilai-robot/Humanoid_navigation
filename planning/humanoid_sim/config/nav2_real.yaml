@@ -40,8 +40,11 @@ bt_navigator:
     odom_topic: /odom
     bt_loop_duration: 20
     default_server_timeout: 20
-    # P1: 自定义 BT——恢复子树去 Spin/BackUp 只留 Clearing+Wait（P1-堵路等待-BT改造方案.md C2）
-    default_nav_to_pose_bt_xml: "$(find-pkg-share humanoid_sim)/behavior_trees/nav_no_spin_w_replanning.xml"
+    # P7 基线（2026-12-07 真机线与仿真对齐）：门控窗口化 + 停稳5拍确认 +
+    # 外层两轮清图新鲜路径检查 + fail-fast w=1，详见 BT 头注释。
+    # 看门狗 zero_silence_backstop_s 仍取默认 90s：仿真实测单次停等 15–35s；
+    # 边缘格闪烁理论最坏可越 90s（BT 头注释），真机动态障碍场景前须联算。
+    default_nav_to_pose_bt_xml: "$(find-pkg-share humanoid_sim)/behavior_trees/nav_no_spin_w_replanning_p5_ff.xml"
 
 # --- 控制器服务器 (MPPI) ---
 controller_server:
