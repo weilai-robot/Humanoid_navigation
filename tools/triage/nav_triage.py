@@ -5,17 +5,19 @@
 再跑一次，页面拾取 judgment.json。脚本不改写判断，AI 不改写数字。
 
 用法:
-  python3 nav_triage.py --list
-  python3 nav_triage.py --only 160608,171816 --out /tmp/triage_demo
-  python3 nav_triage.py --only 160608,171816 --out /tmp/triage_demo --judgment j.json
-  python3 nav_triage.py --only 160608 --no-render      # 只算指标
-  python3 nav_triage.py --only 160608 --root /path/to/bags --map-pgm /path/map.pgm
+  python3 tools/triage/nav_triage.py --list
+  python3 tools/triage/nav_triage.py --only 160608,171816 --out /tmp/triage_demo
+  python3 tools/triage/nav_triage.py --only 160608,171816 --out /tmp/triage_demo --judgment j.json
+  python3 tools/triage/nav_triage.py --only 160608 --no-render      # 只算指标
+  python3 tools/triage/nav_triage.py --only 160608 --root /path/to/bags --map-pgm /path/map.pgm
 
 约定:
   --only 接受短号（160608）、完整 label（auto_160608）或目录名。
   judgment 优先级：--judgment > <out>/judgment.json > {}；字段缺失用默认。
   输出目录写 index.html / metrics.json / judgment.json（实际生效的那份）。
   包目录只读；不启动导航、不起 81、不动机器人。
+  两遍流程、judgment 字段与审计归档约定见同目录 README.md / SKILL.md /
+  judgment.md / AUDIT_TEMPLATE.md。
 """
 import argparse
 import csv
@@ -713,12 +715,15 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--root", default=str(g.DEFAULT_ROOT),
-                    help="试次包根目录（默认真机 11-18/19 集）")
+                    help="试次包根目录（默认取 F1/reports/nav_test_record，"
+                         "不存在则退回 ~/bags/minipc_nav_test_record；可用 "
+                         "NAV_TRIAGE_ROOT 覆盖）")
     ap.add_argument("--only", default="", help="逗号分隔：短号 / 完整 label / 目录名")
     ap.add_argument("--out", default="", help="输出目录（默认 ./triage_<labels>）")
     ap.add_argument("--judgment", default="", help="judgment.json 路径")
     ap.add_argument("--map-pgm", default=str(g.DEFAULT_MAP_PGM),
-                    help="静态地图 pgm（默认 robot_lab_20261030）")
+                    help="静态地图 pgm（默认仓内 navigation/planning/"
+                         "humanoid_sim/maps/robot_lab_20261030.pgm）")
     ap.add_argument("--map-yaml", default="",
                     help="静态地图 yaml（默认与 pgm 同名）")
     ap.add_argument("--list", action="store_true", help="列出可用试次后退出")

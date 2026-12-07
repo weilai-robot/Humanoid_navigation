@@ -178,7 +178,7 @@ footer{margin-top:48px;padding-top:16px;border-top:1px solid var(--border);
 @@METHOD@@
 
 <footer>
-  生成器：<span class="mono">F1/navigation/tools/nav_triage.py</span> ·
+  生成器：<span class="mono">F1/navigation/tools/triage/nav_triage.py</span> ·
   数据源：<span class="mono">@@ROOT@@</span> ·
   本页只读，不改 F1 / navigation / nav-tools，不占 81，不动机器人。
 </footer>

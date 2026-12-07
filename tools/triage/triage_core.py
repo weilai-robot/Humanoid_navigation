@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """确定性提取层：读包 → 指标 → 分类。不做判断、不写页面。
 
-从 audit/2026-12-02_trial_triage/gen_triage.py 原样搬出（L73–L655），只改了
+从 docs/audit/2026-12-02_trial_triage/gen_triage.py 原样搬出（L73–L655），只改了
 三件事：路径改为参数（root / map_pgm / map_yaml）、去掉 11 腿硬编码清单、
-import 同目录 bag_analyze。**classify() 保持原样**——历史页面分类口径不变。
+import 上一级目录的 bag_analyze。**classify() 保持原样**——历史页面分类口径不变。
 
 只读：不写 bag 目录、不改 navigation/F1、不起仿真/真机。
 """
@@ -11,17 +11,41 @@ import base64
 import html
 import io
 import math
+import os
 import sys
 from pathlib import Path
 
 from PIL import Image
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+TOOLS_DIR = Path(__file__).resolve().parent.parent   # tools/
+sys.path.insert(0, str(TOOLS_DIR))
 import bag_analyze as ba  # noqa: E402
 
-DEFAULT_ROOT = Path("/home/hmj/bags/minipc_nav_test_record")
-DEFAULT_MAP_PGM = Path("/home/hmj/humanoid_ws/maps/robot_lab_20261030.pgm")
+# 本文件在 <repo>/tools/triage/，repo 根 = TOOLS_DIR.parent
+NAV_ROOT = TOOLS_DIR.parent
+DEFAULT_MAP_PGM = NAV_ROOT / "planning/humanoid_sim/maps/robot_lab_20261030.pgm"
 DEFAULT_MAP_YAML = DEFAULT_MAP_PGM.with_suffix(".yaml")
+
+
+def _default_root():
+    """试次包根目录，按“离录制落点最近”的顺序取第一个存在的。
+
+    真机 `record_nav_trial.sh` 写在 <F1>/reports/nav_test_record/；navigation
+    作为 F1 子模块时 NAV_ROOT.parent 就是 F1。独立 clone navigation 时退回
+    ~/bags/minipc_nav_test_record 或当前目录下的 reports/。环境变量优先。
+    """
+    env = os.environ.get("NAV_TRIAGE_ROOT")
+    if env:
+        return Path(env)
+    for cand in (NAV_ROOT.parent / "reports/nav_test_record",
+                 Path.home() / "bags/minipc_nav_test_record",
+                 Path.cwd() / "reports/nav_test_record"):
+        if cand.is_dir():
+            return cand
+    return NAV_ROOT.parent / "reports/nav_test_record"
+
+
+DEFAULT_ROOT = _default_root()
 
 CAT = {
     "arrive_orbit": ("绕圈到达", "cat-arrive"),

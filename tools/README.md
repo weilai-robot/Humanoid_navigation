@@ -14,7 +14,7 @@
 | bag_analyze.py | rosbag2 离线导航指标 + 命令-响应对照（零 ROS 依赖，WSL/81/minipc 均可跑；也是 `triage_core.py` 的依赖库） | `python3 tools/bag_analyze.py BAG [BAG ...] [--goal X Y YAW] [--csv\|--json\|--dump-timeline]` |
 | d1_judge.py | 七维度 D1 判定（命令-响应批判别，吃 S1/S2/... 场景采集目录） | `python3 tools/d1_judge.py RUNS... [-o OUT]` |
 | goals_from_trials.py | 真机试次 notes.md → r2s_chain goal JSON（T1，聚类去重，stdout 纯 JSON 可 `$()` 直喂） | `python3 tools/goals_from_trials.py TRIALS_ROOT [-o g.json] [--trial LABEL]` → `r2s_chain.py goals "$GOALS"` |
-| nav_triage.py | 试次包分层审计单页（`triage_core.py` 算指标 + `triage_template.py` 骨架；AI 写 `judgment.json`，两遍渲染） | `python3 tools/nav_triage.py --list` / `--only 160608,171816 --out DIR`（再跑一遍拾取 judgment），详见 skill `nav-trial-triage` |
+| [triage/](triage/) | 试次包分层审计（`nav_triage.py` + `triage_core.py` + `triage_template.py`；AI 写 `judgment.json`，两遍渲染）；含 skill、judgment 字段规范与审计归档模板 | `python3 tools/triage/nav_triage.py --list` / `--only 160608,171816 --out DIR`（再跑一遍拾取 judgment），详见 [triage/README.md](triage/README.md) |
 
 ### 在线 / 回放（需 rclpy 或盘上 nav2）
 
@@ -25,14 +25,20 @@
 
 三机可得：本仓 dual remote（origin github + gitlab），81/minipc `git pull` 即用；真机侧离线分析无需 F1 集成仓同步。
 
-## 分组约定（暂不建子目录）
+## 分组约定
 
-不按“看起来整齐”搬目录，按引用成本算。触发条件（满足任一）再起子目录：
+不按“看起来整齐”搬目录，按引用成本算。子目录触发条件（满足任一）：
 
-- 某一族 ≥3 个只互相引用的文件（现在 triage 三件套是唯一候选）；
+- 某一族 ≥3 个只互相引用的文件；
 - 本目录 `.py` 超过 ~15 个。
 
-在此之前保持扁平：`docs/`、`audit/`、`F1/scripts/` 里约 30 处引用这些路径，搬目录会让历史页面与交接档失真。届时建议布局：`triage/`（三件套）、`replay/`、`live/`、`legacy/`，`bag_analyze.py` 留顶层作共享库。
+**2026-12-07：`triage/` 已触发**——三件套只互相引用，并承载 agent skill、
+judgment 字段规范与审计归档模板，整体移入 `triage/`。`bag_analyze.py` 留顶层
+作共享库（triage 与其它离线分析共用），`nav_replay.py` 等暂留顶层。
+
+其余仍保持扁平。后续候选布局：`replay/`、`live/`、`legacy/`。再搬动时同步更新
+`docs/`（含 `docs/audit/`）与 `F1/scripts/` 的现行引用；历史归档页与交接档里
+的旧路径不追改，作为当时运行记录保留。
 
 ## 遗留（冻结，勿删）
 
