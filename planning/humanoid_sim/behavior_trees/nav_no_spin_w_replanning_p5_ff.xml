@@ -19,9 +19,11 @@
      沉默 0.5s 由 odom_bridge P6b ramp 归零 → 末帧=0 → 线② 零末帧档
      走 90s 兜底 → w≤2~3 不触看门狗（P6b 与线②分级互补，此即本文件
      w 可放宽的前提；A/B 用 w=2 臂时以此注释为依据）。
-  ⚠ 看门狗 zero_silence_backstop_s=90s 耦合重算：本文件外层(2)×内层(5)
-     合法恢复最坏 ≈ 门控耐心 5.3s + 2×(清图~1s + w + 重规划~1.5s)
-     ≈ 12s(w=1)/14s(w=2) << 90s，无假触发；90s 暂不改，A/B 后可收紧。
+  ⚠ 看门狗 zero_silence_backstop_s=90s 耦合重算：外层两轮检查后不再用
+     旧「清图~1s + Wait 5」量级。持续 invalid ≈27s 外层 + 门控 ~12s << 90s；
+     但边缘格闪烁最坏（每组拖满 5 拍）可达 ≈120s 外层，会越过 90s 兜底。
+     静态盲区箱场景不会出现；动态障碍上真机前须把确认 retries 或看门狗
+     一起联算（gate 10 / CheckWindow 10 / 90s 三处）。
   ③ 内层 Context 清图也改 Sequence[清→Wait5] + 外层 RecoveryActions
      Wait 1→5（2026-11-25 落地，即上版「残留未等窗」段预告的下一档）：
      w5 批实证等待窗本身=亚稳暴露、主导 churn=内层无等待清图→幻影
@@ -30,9 +32,85 @@
   ⚠ 内层 FollowPathGate 耐心 5×Wait(1s)+6 检查 ≈5.3s 为 C1 评审定参，
      本文件不动（调它须与外层 retries、90s backstop 三处联算，见
      nav_no_spin_w_replanning.xml 头注释互指）。
-  节点清单与 nav_no_spin_w_replanning.xml 完全一致（Sequence/Wait/
-  ClearEntireCostmap/GoalUpdated 均为树内已有类型），无新节点加载风险；
-  P-0 式树加载冒烟留待 A/B 准备轮。
+  ⚠ A 变体（2026-12-02 窗口化，分支 nav/gate-window）：原门控对整条
+     剩余路径做 IsPathValid，远端(>1.5m)变化也会 trip；而 1Hz 重规划
+     多数情况下已能绕开，这一停是多余的。现改为 TruncatePathLocal 把
+     {path} 截成「机器人最近点起向前 1.5m」的 {gate_path}，门控只看该
+     窗口；FollowPath 仍吃全路径（on_wait_for_result 运行中换径，无需
+     额外重规划触发）。1.5m 依据：仿真 max_decel=0.1 → 0.44m/s 刹停
+     0.96m + ≤1s 检测/重规划 ≈0.44m ≈1.4m；真机 max_decel=0.5 →
+     0.19m，余量充足。完全堵死不因此受益：无路时由 ComputePathToPose
+     失败 → PipelineSequence FAILURE → halt FollowPath 停车，非门控。
+  ⚠ TruncatePathLocal 是 Humble 默认插件表已含节点（bt-navigator
+     1.1.20 源码 plugin_lib_names 在案，/opt/ros/humble/lib 的 .so 在
+     案），无需覆写；查 TF 失败时返回 FAILURE（等效 trip），与
+     is_path_valid 共用 blackboard tf_buffer（navigator.hpp:175 注入）
+     与 0.2s 容差，风险同量级；树加载冒烟已过（dummy action/service +
+     bt_navigator activate → active，2026-12-02）。
+  ⚠ 停车保持 + 复走确认（2026-12-03）：实测 1s 等待窗不足以停稳——A-1
+     腿 0.9s 零速令窗内 GT 仍前移 ≈0.15m、复走瞬间仍有 ≈0.16m/s；
+     仿真 max_decel≈0.1，0.44m/s 刹停需 ≈4.4s/0.96m（0.22–0.25m/s
+     实测速度下 ≈2.2s）。故 invalid 仍立即 halt FollowPath（零速令→
+     按限减速），复走改为「连续 5 次 1Hz 采样全部有效」：每秒重新取
+     当前 {path} 截 1.5m 窗口做 IsPathValid，任一采样 invalid 即清零
+     重来。纯 XML 实现=嵌套 RecoveryNode：FollowPathGate 的 child1
+     由 Wait 1 换为 GateResumeConfirm（retries=10，child0=Sequence
+     [5×(Wait 1→TruncatePathLocal→IsPathValid)]，child1=Wait 0）。
+     FollowPathGate retries 5→10：一次确认复走计一次，行人在走廊来回
+     穿行时可允许更多次停→确认→复走。
+     ⚠ nav2 Wait 的 wait_duration 是 InputPort<int>（秒），小数会被截断
+     ——child1 写 0.2 实测解析为 0（pane 日志出现 0.000s 的 Running wait）。
+     现显式写 0：失败采样后不额外退避，下一拍 Wait 1 紧接着采样，等价
+     连续 1Hz 采样（间隔不拉长）。若需退避只能写整数 ≥1。
+     预算：持续 invalid 时确认在首个采样即失败 ≈1.06s/次，11 次≈11.7s
+     → FollowPathGate FAILURE → 外层恢复（2026-12-03 起改为两轮
+     清图+新鲜路径 5 拍检查，时间见下方外层段）。看门狗 zero_silence_backstop_s=90s
+     兜底余量充足——注意实测本栈 Wait 期间**不发** cmd_vel 心跳：halt 时
+     controller 发约 0.9s 零速串后完全静默，看门狗按「末帧零+沉默」计时，
+     单次保持最长 ≈18s << 90s。最坏情形（每次确认在末次采样才失败）单轮
+     可达 ≈53s，总量更长，只出现在障碍反复闪现的边缘场景。
+  ⚠ 缺口①（2026-12-03 已闭合）：旧版外层「清双图+Wait 5」直接重启
+     整条流水线，门控首拍只查一次，清图后单帧幻影即可穿透复走。现外层
+     改为「清双图 → Wait 2 → 新鲜路径 5 拍检查」两轮结构（见下）。
+     （r1 实测未触发：三次停的内层尝试数 5/4/6 次，均未耗尽 11 次预算）
+     ② 连续 5s 有效只证明全局 costmap 上的路径不压线，不能证明被遮挡
+     行人已离开，检测延迟仍在；③ 确认对所有 child0 失败生效（含控制器
+     "Failed to get result"），这类失败复走也至少多等 5s；④ 窄槽场景
+     要求连续 5 拍有效，可能把偶发 0.9s 停变成 5s 级保持或诚实失败，
+     待 A/B 实测定性。
+  ⚠ 2026-12-03 首腿实测（同盲区静箱场景，SUCCEEDED 88.2s）：3 次停，
+     保持 15.10/8.76/14.02s（halt→FollowPath 复接受），每腿一次
+     "Failed to get result"；每次保持都以「连续 5 个 1s 采样全有效」结束，
+     中途出现 1–3 拍有效后翻 invalid → 清零重数（正是 253/252 格抽签的
+     时间抖动）。相对窗口版 43–46s，代价是慢约 40s，换来「停稳+5s 干净」；
+     GT 在保持期间未位移。
+  ⚠ 2026-12-03 四腿批（同场景，每腿冷启）：R1 3×门控停 15.10/8.76/14.02s
+     →SUCCEEDED 88.19s/0.33m；R2 2×门控+1×MPPI abort 5.30/7.56/5.30s
+     →SUCCEEDED 63.60s/0.329m；R3 1×门控+1×MPPI+1×规划失败(走外层
+     清图+Wait5，不经确认) →动作 SUCCEEDED 60.56s 但 success=false：
+     复走绕箱西角时 1 次碰撞（GT 3.776,−1.902，距箱西南角 0.183m），
+     位置误差 0.354m 刚越 0.35m 判据；碰撞发生在缺口①那条外层路径上，
+     单腿无对照，不能归因于确认机制。R4 冷启腿不执行（vmax=0，
+     TIMEOUT 154.95s），4 次 MPPI abort 仍各跑满 5 拍确认后复走，
+     属已知无效腿。四腿里内层 retries=10 从未耗尽。证据与讨论见
+     docs/nav/改进TODO/P7-停稳5s复走确认-仿真验证-2026-12-03.md。
+  ⚠ 2026-12-03 外层两轮清图+检查（本版实现，闭合缺口①）：外层 child1
+     由 Sequence[清局部图→清全局图→Wait 5] 改为 RecoveryNode
+     ClearCheckTwice(retries=1 → 2 轮)：每轮 Sequence[清局部图→清全局图
+     →Wait 2→CheckWindow]。CheckWindow(retries=10 → 最多 11 组) 每组
+     5 拍，每拍 Wait1→ComputePathToPose 重写 {path}→TruncatePathLocal
+     1.5m→IsPathValid；5 拍全有效才算通过。任一轮通过即复走；两轮都失败
+     → 外层 child1 FAILURE → Goal FAILED（不再消耗 NavigateRecovery
+     retries=2）。Wait 2 的依据：clear_entirely 会 resetLayers，障碍层
+     resetBuffersLastUpdated 丢弃清图前观测，全局图 1Hz，2s≈2 个更新周期
+     后才能重铺，立即检查会读到「真空图」。持续 invalid 每轮 ≈13.7s
+     （2+11.7），两轮 ≈27s；闪烁最坏每轮 ≈60s，两轮 ≈120s（可能触 90s
+     看门狗，静态盲区箱不触发）。
+  ⚠ 已知代价/缺口：②按地点刷新额度仍未实现；③CheckWindow 内每次规划
+     失败也算该组失败，持续规划失败会在两轮后诚实 Goal FAILED；④动态
+     障碍在 5 拍间离开又回来仍可能被一次组通过，检测延迟仍在。
+  节点清单除新增 TruncatePathLocal 外与 nav_no_spin_w_replanning.xml
+  同构（Sequence/Wait/ClearEntireCostmap/GoalUpdated 均为树内已有类型）。
 -->
 <root main_tree_to_execute="MainTree">
   <BehaviorTree ID="MainTree">
@@ -47,23 +125,127 @@
             </Sequence>
           </RecoveryNode>
         </RateController>
-        <RecoveryNode number_of_retries="5" name="FollowPathGate">
+        <RecoveryNode number_of_retries="10" name="FollowPathGate">
           <PipelineSequence name="PathGateAndFollowPath">
             <RateController hz="1.0">
-              <IsPathValid path="{path}"/>
+              <Sequence name="GateNearWindow">
+                <TruncatePathLocal input_path="{path}" output_path="{gate_path}"
+                                   distance_forward="1.5" distance_backward="0.0"
+                                   robot_frame="base_link" transform_tolerance="0.2"/>
+                <IsPathValid path="{gate_path}"/>
+              </Sequence>
             </RateController>
             <FollowPath path="{path}" controller_id="FollowPath"/>
           </PipelineSequence>
-          <Wait wait_duration="1"/>
+          <!-- 复走确认：连续 5 次 1Hz 采样（每次都重新截取当前路径）全部有效
+               才允许复走；任一采样 invalid 立即清零、立即重新数 5 拍。
+               child1 的 Wait 0 是 RecoveryNode 必需的占位（nav2 Wait 端口是
+               整数秒，写 0.2 会被截断成 0；显式写 0 表示不额外退避）。
+               内层预算 10 次失败 ≈11.7s 后交给外层清图恢复；持续 invalid
+               最终 Goal FAILED，不会无限等待。 -->
+          <RecoveryNode number_of_retries="10" name="GateResumeConfirm">
+            <Sequence name="ConfirmFiveClearSeconds">
+              <Wait wait_duration="1"/>
+              <TruncatePathLocal input_path="{path}" output_path="{gate_confirm_path}"
+                                 distance_forward="1.5" distance_backward="0.0"
+                                 robot_frame="base_link" transform_tolerance="0.2"/>
+              <IsPathValid path="{gate_confirm_path}"/>
+              <Wait wait_duration="1"/>
+              <TruncatePathLocal input_path="{path}" output_path="{gate_confirm_path}"
+                                 distance_forward="1.5" distance_backward="0.0"
+                                 robot_frame="base_link" transform_tolerance="0.2"/>
+              <IsPathValid path="{gate_confirm_path}"/>
+              <Wait wait_duration="1"/>
+              <TruncatePathLocal input_path="{path}" output_path="{gate_confirm_path}"
+                                 distance_forward="1.5" distance_backward="0.0"
+                                 robot_frame="base_link" transform_tolerance="0.2"/>
+              <IsPathValid path="{gate_confirm_path}"/>
+              <Wait wait_duration="1"/>
+              <TruncatePathLocal input_path="{path}" output_path="{gate_confirm_path}"
+                                 distance_forward="1.5" distance_backward="0.0"
+                                 robot_frame="base_link" transform_tolerance="0.2"/>
+              <IsPathValid path="{gate_confirm_path}"/>
+              <Wait wait_duration="1"/>
+              <TruncatePathLocal input_path="{path}" output_path="{gate_confirm_path}"
+                                 distance_forward="1.5" distance_backward="0.0"
+                                 robot_frame="base_link" transform_tolerance="0.2"/>
+              <IsPathValid path="{gate_confirm_path}"/>
+            </Sequence>
+            <Wait wait_duration="0"/>
+          </RecoveryNode>
         </RecoveryNode>
       </PipelineSequence>
       <ReactiveFallback name="RecoveryFallback">
         <GoalUpdated/>
-        <Sequence name="RecoveryActions">
-          <ClearEntireCostmap name="ClearLocalCostmap-Subtree" service_name="local_costmap/clear_entirely_local_costmap"/>
-          <ClearEntireCostmap name="ClearGlobalCostmap-Subtree" service_name="global_costmap/clear_entirely_global_costmap"/>
-          <Wait wait_duration="5"/>
-        </Sequence>
+        <!-- 外层两轮「清图 → 静置 → 新鲜路径 5 拍检查」（2026-12-03 实现）：
+             旧版「清双图 + Wait 5」后直接重启流水线，门控首帧只查一次，
+             清图后单帧幻影即可穿透复走（缺口①）。新版每轮 =
+             清局部图 + 清全局图 + Wait 2（等障碍层用新点云重铺）
+             + CheckWindow（retries=10 → 每组 5 拍，最多 11 组）。
+             每组 4 步：Wait 1 → ComputePathToPose 重新规划 {path}
+             → 截最近点向前 1.5m → IsPathValid；5 拍全有效才算一组通过。
+             任一轮通过 → 立即复走；两轮都失败（ClearCheckTwice retries=1
+             = 2 次 child0）→ 外层 child1 FAILURE → Goal FAILED，不再消耗
+             NavigateRecovery retries=2。
+             时间：持续 invalid ≈2+11.7s/轮，两轮 ≈27s；边缘格闪烁最坏
+             ≈2+58s/轮，两轮 ≈120s，可能触到 90s 零速看门狗（静态箱场景
+             实际不触发，动态障碍需另行联算）。 -->
+        <RecoveryNode number_of_retries="1" name="ClearCheckTwice">
+          <Sequence name="ClearThenCheck">
+            <ClearEntireCostmap name="ClearLocalCostmap-Subtree" service_name="local_costmap/clear_entirely_local_costmap"/>
+            <ClearEntireCostmap name="ClearGlobalCostmap-Subtree" service_name="global_costmap/clear_entirely_global_costmap"/>
+            <!-- clear_entirely → resetLayers：master 清零 + 每个插件 reset()；
+                 障碍/体素层 resetBuffersLastUpdated 丢掉清图前旧点云，箱子
+                 必须等清图后的新点云 + 下一拍 1Hz 全局图更新才会重标。
+                 故清完静置 2s（≈2 个全局更新周期）再开始检查，避免读到
+                 「真空图」假有效。 -->
+            <Wait wait_duration="2"/>
+            <RecoveryNode number_of_retries="10" name="CheckWindow">
+              <Sequence name="CheckFiveFresh">
+                <!-- 第 1 拍 -->
+                <Wait wait_duration="1"/>
+                <ComputePathToPose goal="{goal}" path="{path}" planner_id="GridBased"/>
+                <TruncatePathLocal input_path="{path}" output_path="{outer_gate_path}"
+                                   distance_forward="1.5" distance_backward="0.0"
+                                   robot_frame="base_link" transform_tolerance="0.2"/>
+                <IsPathValid path="{outer_gate_path}"/>
+                <!-- 第 2 拍 -->
+                <Wait wait_duration="1"/>
+                <ComputePathToPose goal="{goal}" path="{path}" planner_id="GridBased"/>
+                <TruncatePathLocal input_path="{path}" output_path="{outer_gate_path}"
+                                   distance_forward="1.5" distance_backward="0.0"
+                                   robot_frame="base_link" transform_tolerance="0.2"/>
+                <IsPathValid path="{outer_gate_path}"/>
+                <!-- 第 3 拍 -->
+                <Wait wait_duration="1"/>
+                <ComputePathToPose goal="{goal}" path="{path}" planner_id="GridBased"/>
+                <TruncatePathLocal input_path="{path}" output_path="{outer_gate_path}"
+                                   distance_forward="1.5" distance_backward="0.0"
+                                   robot_frame="base_link" transform_tolerance="0.2"/>
+                <IsPathValid path="{outer_gate_path}"/>
+                <!-- 第 4 拍 -->
+                <Wait wait_duration="1"/>
+                <ComputePathToPose goal="{goal}" path="{path}" planner_id="GridBased"/>
+                <TruncatePathLocal input_path="{path}" output_path="{outer_gate_path}"
+                                   distance_forward="1.5" distance_backward="0.0"
+                                   robot_frame="base_link" transform_tolerance="0.2"/>
+                <IsPathValid path="{outer_gate_path}"/>
+                <!-- 第 5 拍 -->
+                <Wait wait_duration="1"/>
+                <ComputePathToPose goal="{goal}" path="{path}" planner_id="GridBased"/>
+                <TruncatePathLocal input_path="{path}" output_path="{outer_gate_path}"
+                                   distance_forward="1.5" distance_backward="0.0"
+                                   robot_frame="base_link" transform_tolerance="0.2"/>
+                <IsPathValid path="{outer_gate_path}"/>
+              </Sequence>
+              <!-- RecoveryNode 的 child1 必须成功才能重来一组；Wait 0 占位，
+                   失败采样后不额外退避，下一组从 Wait 1 重新数 5 拍。 -->
+              <Wait wait_duration="0"/>
+            </RecoveryNode>
+          </Sequence>
+          <!-- 第一轮失败后的占位；成功即重试 child0 → 第二次清图 + 检查。 -->
+          <Wait wait_duration="0"/>
+        </RecoveryNode>
       </ReactiveFallback>
     </RecoveryNode>
   </BehaviorTree>
