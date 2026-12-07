@@ -41,7 +41,7 @@
         publish:
             path_en: true
             effect_map_en: false
-            map_en: true
+            map_en: false               # 2026-12-07 仿真同修A: 关闭 /Laser_map 累积
             scan_publish_en: true
             dense_publish_en: true
             scan_bodyframe_pub_en: true
