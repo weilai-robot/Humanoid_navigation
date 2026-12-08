@@ -174,7 +174,7 @@ def dec_status(data):
 
 
 STATUS_NAME = {0: "UNKNOWN", 1: "ACCEPTED", 2: "EXECUTING", 3: "CANCEL_REQ",
-               4: "SUCCEEDED", 5: "ABORTED", 6: "CANCELED"}
+               4: "SUCCEEDED", 5: "CANCELED", 6: "ABORTED"}
 
 
 def dec_std(data, typ):

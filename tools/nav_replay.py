@@ -84,8 +84,8 @@ LIMITS = {
     "budget": "回放预算=源 bag 窗口；回放比源慢会被 bag EOF 截断（bag_eof=True）",
 }
 
-GOAL_STATUS = {4: "SUCCEEDED", 5: "ABORTED", 6: "CANCELED", 2: "REJECTED",
-               1: "ACCEPTED", 0: "UNKNOWN"}
+GOAL_STATUS = {4: "SUCCEEDED", 5: "CANCELED", 6: "ABORTED", 2: "EXECUTING",
+               3: "CANCELING", 1: "ACCEPTED", 0: "UNKNOWN"}
 
 
 def log(msg):
