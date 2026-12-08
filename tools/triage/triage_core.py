@@ -49,6 +49,7 @@ DEFAULT_ROOT = _default_root()
 
 CAT = {
     "arrive_orbit": ("绕圈到达", "cat-arrive"),
+    "arrive_direct": ("直达到达", "cat-arrive"),
     "nav": ("导航自己在转", "cat-nav"),
     "legs": ("腿没跟上", "cat-legs"),
     "startup": ("启动 / 通信", "cat-start"),
@@ -348,6 +349,11 @@ def reason(t, m, cat):
         return (f"包内 /cmd_vel 帧数 0（录制端没订上，非导航无令）：累计位姿路程"
                 f"{pm:.2f}m、首末净位移 {fmt(net, 2)}m、末距目标 {g:.2f}m；"
                 f"按 P3 门禁不参与位姿阈值分类，轨迹仅供参考。")
+    if cat == "arrive_direct":
+        ratio = f"（1.2s 口径路径比 {pr:.1f}× < 2.0）" if pr is not None else ""
+        return (f"末距目标 {g:.2f}m；累计位姿路程 {pm:.1f}m、首末净位移 "
+                f"{fmt(net, 1)}m{ratio}。"
+                f"直线到达目标，属正常到达；除非指标异常，无需归因。")
     if cat == "arrive_orbit":
         prr = m.get("path_ratio_raw") or pr
         return (f"末距目标 {g:.2f}m；累计位姿路程 {pm:.1f}m、首末净位移 {net:.1f}m / "
@@ -550,8 +556,8 @@ def extract(base, name, label, date, goal, manual, rc):
         "frame": frame,
         "anchor_rel": round(anchor - bag_t0, 1),
         "category": cat,
-        "cat_label": CAT[cat][0],
-        "cat_class": CAT[cat][1],
+        "cat_label": CAT.get(cat, ("无法判断", "cat-unknown"))[0],
+        "cat_class": CAT.get(cat, ("无法判断", "cat-unknown"))[1],
         "reason": reason({"fall_note": ""}, m, cat),
         "metrics": m,
         "t": t_axis,
