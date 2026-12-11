@@ -17,6 +17,7 @@ find_package(ament_cmake REQUIRED)
 find_package(rclcpp REQUIRED)
 find_package(rclpy REQUIRED)
 find_package(std_msgs REQUIRED)
+find_package(diagnostic_msgs REQUIRED)
 find_package(geometry_msgs REQUIRED)
 find_package(nav_msgs REQUIRED)
 find_package(sensor_msgs REQUIRED)
@@ -125,31 +126,35 @@ message(STATUS "Open3D: found at ${Open3D_DIR}")
 # ===========================================================================
 # Fix Open3D library linking
 #
-# Open3D 预编译包用 LLVM libc++ 构建 (std::__1:: 命名空间)。
-# ROS2/conda 环境用 GCC libstdc++ (std:: 命名空间)。
-# 解决方案: 只移除 librt (Ubuntu 22.04+ 已合并到 libc)，
-#           但保留 libc++ 并在系统路径中查找它 (需要 apt install libc++-dev)。
-#           链接器同时链接 libstdc++ (GCC 默认) + libc++ (显式添加)，
-#           两套符号各取所需，互不冲突。
+# Open3D 的 Open3DTargets.cmake 硬编码了若干绝对路径依赖，这些路径在本机
+# 的 C++ 预编译包 (open3d141, cxx11 ABI) 里并不成立:
+#   - librt.so   : Ubuntu 22.04+ 已合并进 libc
+#   - libc++.so / libc++abi.so : 预编译包实际用 libstdc++ 构建
+#     (libOpen3D.a 中零 std::__1 符号)，本机也没有这两个库
+# 因此统一从 imported targets 和 Open3D_LIBRARIES 中剔除这些条目。
+# 若某些机器上确为 libc++ 构建的包，下面仍会探测并显式链接 libc++。
 # ===========================================================================
 
-# --- 查找系统中的 libc++ ---
+# --- 查找系统中的 libc++ (仅当真实存在 libc++ 时才链接) ---
 find_library(LIBCXX_LIB NAMES libc++.so libc++.so.1
         PATHS /usr/lib/x86_64-linux-gnu /usr/lib /lib/x86_64-linux-gnu)
 find_library(LIBCXXABI_LIB NAMES libc++abi.so libc++abi.so.1
         PATHS /usr/lib/x86_64-linux-gnu /usr/lib /lib/x86_64-linux-gnu)
 
-if(LIBCXX_LIB)
-        message(STATUS "Open3D: found libc++ at ${LIBCXX_LIB}")
+set(O3D_LIBCXX_LIBS "")
+if(LIBCXX_LIB AND "${LIBCXX_LIB}" MATCHES ".*libc\\+\\+\\.so")
+        list(APPEND O3D_LIBCXX_LIBS "${LIBCXX_LIB}")
+endif()
+if(LIBCXXABI_LIB AND "${LIBCXXABI_LIB}" MATCHES ".*libc\\+\\+abi\\.so")
+        list(APPEND O3D_LIBCXX_LIBS "${LIBCXXABI_LIB}")
+endif()
+if(O3D_LIBCXX_LIBS)
+        message(STATUS "Open3D: linking libc++ explicitly: ${O3D_LIBCXX_LIBS}")
 else()
-        message(WARNING
-                "Open3D: libc++ not found!\n"
-                "  Open3D prebuilt uses LLVM libc++. Please install:\n"
-                "    sudo apt install libc++-dev libc++abi-dev\n"
-                "  Then rebuild.")
+        message(STATUS "Open3D: no libc++ on system, relying on libstdc++ (cxx11 ABI package)")
 endif()
 
-# --- 从 Open3D imported targets 中移除 librt (已合并到 libc) ---
+# --- 从 Open3D imported targets 中移除 librt / libc++ 绝对路径 ---
 foreach(target Open3D::Open3D Open3D::3rdparty_filament Open3D::3rdparty_glfw Open3D::3rdparty_rply Open3D::3rdparty_glew)
         if(TARGET ${target})
                 get_target_property(LINK_LIBS ${target} INTERFACE_LINK_LIBRARIES)
@@ -158,7 +163,9 @@ foreach(target Open3D::Open3D Open3D::3rdparty_filament Open3D::3rdparty_glfw Op
                         set(FILTERED_LIBS "")
 
                         foreach(lib ${LINK_LIBS})
-                                if(NOT "${lib}" MATCHES ".*librt\\.so.*")
+                                if(NOT "${lib}" MATCHES ".*librt\\.so.*" AND
+                                   NOT "${lib}" MATCHES ".*libc\\+\\+\\.so.*" AND
+                                   NOT "${lib}" MATCHES ".*libc\\+\\+abi\\.so.*")
                                         list(APPEND FILTERED_LIBS ${lib})
                                 endif()
                         endforeach()
@@ -168,12 +175,14 @@ foreach(target Open3D::Open3D Open3D::3rdparty_filament Open3D::3rdparty_glfw Op
         endif()
 endforeach()
 
-# --- 从 Open3D_LIBRARIES 变量中移除 librt ---
+# --- 从 Open3D_LIBRARIES 变量中移除 librt / libc++ 绝对路径 ---
 if(Open3D_LIBRARIES)
         set(FILTERED_O3D_LIBS "")
 
         foreach(lib ${Open3D_LIBRARIES})
-                if(NOT "${lib}" MATCHES ".*librt\\.so.*")
+                if(NOT "${lib}" MATCHES ".*librt\\.so.*" AND
+                   NOT "${lib}" MATCHES ".*libc\\+\\+\\.so.*" AND
+                   NOT "${lib}" MATCHES ".*libc\\+\\+abi\\.so.*")
                         list(APPEND FILTERED_O3D_LIBS ${lib})
                 endif()
         endforeach()
@@ -191,7 +200,7 @@ include_directories(
 
 # Build open3d_registration library
 add_library(open3d_registration src/open3d_registration/open3d_registration.cpp)
-target_link_libraries(open3d_registration ${Open3D_LIBRARIES} ${LIBCXX_LIB} ${LIBCXXABI_LIB})
+target_link_libraries(open3d_registration ${Open3D_LIBRARIES} ${O3D_LIBCXX_LIBS})
 ament_target_dependencies(open3d_registration
         rclcpp
         sensor_msgs
@@ -200,7 +209,7 @@ ament_target_dependencies(open3d_registration
 
 # Build open3d_conversions library
 add_library(open3d_conversions src/open3d_conversions/open3d_conversions.cpp)
-target_link_libraries(open3d_conversions ${Open3D_LIBRARIES} ${LIBCXX_LIB} ${LIBCXXABI_LIB})
+target_link_libraries(open3d_conversions ${Open3D_LIBRARIES} ${O3D_LIBCXX_LIBS})
 ament_target_dependencies(open3d_conversions
         rclcpp
         sensor_msgs
@@ -217,14 +226,14 @@ ament_target_dependencies(open3d_conversions
 add_executable(global_localization_node src/global_localization.cpp)
 target_link_libraries(global_localization_node
         ${Open3D_LIBRARIES}
-        ${LIBCXX_LIB}
-        ${LIBCXXABI_LIB}
+        ${O3D_LIBCXX_LIBS}
         open3d_registration
         open3d_conversions
 )
 ament_target_dependencies(global_localization_node
         rclcpp
         std_msgs
+        diagnostic_msgs
         geometry_msgs
         nav_msgs
         sensor_msgs
@@ -268,6 +277,10 @@ install(DIRECTORY include/
 if(BUILD_TESTING)
         find_package(ament_lint_auto REQUIRED)
         ament_lint_auto_find_test_dependencies()
+
+        # 定位健康状态机单测：纯 C++ 头文件，不依赖 ROS/ICP/Open3D
+        find_package(ament_cmake_gtest REQUIRED)
+        ament_add_gtest(test_loc_health test/test_loc_health.cpp)
 endif()
 
 ament_package()

@@ -11,10 +11,21 @@
 #include <geometry_msgs/msg/pose_with_covariance_stamped.hpp>
 #include <geometry_msgs/msg/pose_stamped.hpp>
 #include <std_msgs/msg/float32.hpp>
+#include <diagnostic_msgs/msg/diagnostic_array.hpp>
+#include <diagnostic_msgs/msg/diagnostic_status.hpp>
+#include <diagnostic_msgs/msg/key_value.hpp>
 
 #include <tf2_eigen/tf2_eigen.hpp>
 #include <queue>
+#include <deque>
+#include <mutex>
+#include <string>
+#include <vector>
+#include <algorithm>
+#include <atomic>
 #include <cmath>
+#include <cstdint>
+#include <cstdio>
 // #include <pcl/common/transforms.h>
 
 #include <Eigen/Core>
@@ -25,6 +36,11 @@
 #include "open3d_conversions/open3d_conversions.h"
 
 #define PI 3.1415926
+
+// 定位健康监测（L2）：状态机 + 检测信号，实现在 include/open3d_loc/loc_health.hpp
+// 默认关闭：loc_health_enable=false 时不建 publisher/timer、不订阅 /cmd_vel、
+// 不改变 ICP 周期与任何现有输出，只在回调里走几个常量 false 分支。
+#include "open3d_loc/loc_health.hpp"
 
 class KalmanFilter
 {
@@ -96,6 +112,9 @@ public:
     void StartLoc();
 
     void Localization();
+
+    /// @brief 2 Hz 健康状态输出 + 迁移事件日志（仅 loc_health_enable=true 时创建）
+    void PublishLocStatus();
 
     /// @brief 欧拉角转mat3x3（度；R = Rx(roll)*Ry(pitch)*Rz(yaw)）
     /// @param euler
@@ -218,6 +237,15 @@ private:
 
     /// @brief 初始化成功标志
     bool loc_initialized_ = false;
+
+    /// @brief 定位健康监测（默认关闭；开启时不改变 ICP 与发布语义）
+    loc_health::HealthMonitor health_;
+    bool loc_health_enable_ = false;
+    double loc_status_period_s_ = 0.5;
+    rclcpp::Publisher<diagnostic_msgs::msg::DiagnosticArray>::SharedPtr pub_loc_status_;
+    rclcpp::TimerBase::SharedPtr timer_loc_status_;
+    /// @brief 位姿版本号：每次接受 ICP / 操作员重定位 +1（供事件取证对账）
+    std::atomic<uint64_t> pose_version_{0};
 
     /// @brief 当前定位overlap，confidence
     double loc_fitness_;
@@ -388,6 +416,78 @@ GloabalLocalization::GloabalLocalization() : Node("global_loc_node"),
         max_init_retries_ = 1;
     }
 
+    // ---- 定位健康监测（默认关闭）----
+    loc_health::Config health_cfg;
+    this->declare_parameter<bool>("loc_health_enable", false);
+    this->declare_parameter<double>("loc_status_period_s", 0.5);
+    this->declare_parameter<int>("loc_degraded_reject_streak", 2);
+    this->declare_parameter<int>("loc_lost_reject_streak", 4);
+    this->declare_parameter<double>("loc_health_window_s", 20.0);
+    this->declare_parameter<int>("loc_health_window_min_attempts", 6);
+    this->declare_parameter<double>("loc_degraded_accept_rate", 0.5);
+    this->declare_parameter<double>("loc_lost_hold_s", 10.0);
+    this->declare_parameter<double>("loc_lost_no_accept_s", 10.0);
+    this->declare_parameter<int>("loc_ok_accept_streak", 3);
+    this->declare_parameter<double>("loc_ok_fitness_margin", 0.05);
+    this->declare_parameter<double>("loc_degraded_odom_window_s", 0.6);
+    this->declare_parameter<double>("loc_degraded_odom_window_vmax_mps", 0.5);
+    this->declare_parameter<double>("loc_degraded_odom_window_margin_m", 0.10);
+    this->declare_parameter<double>("loc_degraded_odom_jump_m", 0.30);
+    this->declare_parameter<double>("loc_health_retry_period_s", 0.5);
+    this->declare_parameter<int>("loc_health_fast_retry_max", 4);
+    this->declare_parameter<double>("loc_ok_innovation_max_m", 0.0);
+    this->declare_parameter<double>("loc_ok_innovation_max_deg", 0.0);
+
+    this->get_parameter("loc_health_enable", health_cfg.enable);
+    this->get_parameter("loc_status_period_s", loc_status_period_s_);
+    this->get_parameter("loc_degraded_reject_streak", health_cfg.degraded_reject_streak);
+    this->get_parameter("loc_lost_reject_streak", health_cfg.lost_reject_streak);
+    this->get_parameter("loc_health_window_s", health_cfg.window_s);
+    this->get_parameter("loc_health_window_min_attempts", health_cfg.window_min_attempts);
+    this->get_parameter("loc_degraded_accept_rate", health_cfg.degraded_accept_rate);
+    this->get_parameter("loc_lost_hold_s", health_cfg.lost_hold_s);
+    this->get_parameter("loc_lost_no_accept_s", health_cfg.lost_no_accept_s);
+    this->get_parameter("loc_ok_accept_streak", health_cfg.ok_accept_streak);
+    this->get_parameter("loc_ok_fitness_margin", health_cfg.ok_fitness_margin);
+    this->get_parameter("loc_degraded_odom_window_s", health_cfg.phys_window_s);
+    this->get_parameter("loc_degraded_odom_window_vmax_mps", health_cfg.phys_vmax_mps);
+    this->get_parameter("loc_degraded_odom_window_margin_m", health_cfg.phys_margin_m);
+    this->get_parameter("loc_degraded_odom_jump_m", health_cfg.single_frame_jump_m);
+    this->get_parameter("loc_health_retry_period_s", health_cfg.fast_retry_period_s);
+    this->get_parameter("loc_health_fast_retry_max", health_cfg.fast_retry_max);
+    this->get_parameter("loc_ok_innovation_max_m", health_cfg.ok_innovation_max_m);
+    this->get_parameter("loc_ok_innovation_max_deg", health_cfg.ok_innovation_max_deg);
+    health_cfg.fitness_threshold = threshold_fitness_;
+
+    if (loc_status_period_s_ < 0.1)
+        loc_status_period_s_ = 0.5;
+    if (health_cfg.lost_reject_streak < health_cfg.degraded_reject_streak)
+        health_cfg.lost_reject_streak = health_cfg.degraded_reject_streak;
+    if (health_cfg.ok_accept_streak < 1)
+        health_cfg.ok_accept_streak = 1;
+    health_.Configure(health_cfg);
+    loc_health_enable_ = health_cfg.enable;
+
+    if (loc_health_enable_)
+    {
+        pub_loc_status_ = this->create_publisher<diagnostic_msgs::msg::DiagnosticArray>("/loc_status", 10);
+        timer_loc_status_ = this->create_wall_timer(
+            std::chrono::duration<double>(loc_status_period_s_),
+            std::bind(&GloabalLocalization::PublishLocStatus, this));
+        RCLCPP_WARN(this->get_logger(),
+                    "loc health ENABLED: status=%.1fs window=%.1fs reject_streak=%d/%d "
+                    "phys=%.2fs*%.2fm/s+%.2fm lost_hold=%.1fs fast_retry=%.2fs x%d",
+                    loc_status_period_s_, health_cfg.window_s,
+                    health_cfg.degraded_reject_streak, health_cfg.lost_reject_streak,
+                    health_cfg.phys_window_s, health_cfg.phys_vmax_mps, health_cfg.phys_margin_m,
+                    health_cfg.lost_hold_s, health_cfg.fast_retry_period_s, health_cfg.fast_retry_max);
+    }
+    else
+    {
+        RCLCPP_INFO(this->get_logger(),
+                    "loc health disabled (default): no /loc_status, ICP/publish unchanged");
+    }
+
     RCLCPP_INFO(this->get_logger(),
                 "init upright gate: max_roll=%.1fdeg max_pitch=%.1fdeg max_retries=%d",
                 max_init_roll_deg_, max_init_pitch_deg_, max_init_retries_);
@@ -531,6 +631,22 @@ void GloabalLocalization::CallbackBaselink2Odom(const nav_msgs::msg::Odometry::S
     Eigen::Isometry3d Isometry3d_baselink2map;
     mat_baselink2map_ = mat_odom2map_ * mat_baselink2odom_;
     Isometry3d_baselink2map.matrix() = mat_baselink2map_;
+
+    /// 健康监测：只用本回调局部矩阵（odom/map 两套位姿都从局部量算），不再加锁读共享状态
+    if (loc_health_enable_)
+    {
+        const double health_x = mat_baselink2odom_(0, 3);
+        const double health_y = mat_baselink2odom_(1, 3);
+        const double health_yaw = std::atan2(mat_baselink2odom_(1, 0), mat_baselink2odom_(0, 0));
+        const double health_map_x = mat_baselink2map_(0, 3);
+        const double health_map_y = mat_baselink2map_(1, 3);
+        const double health_map_yaw = std::atan2(mat_baselink2map_(1, 0), mat_baselink2map_(0, 0));
+        health_.OnOdom(health_x, health_y, health_yaw,
+                       health_map_x, health_map_y, health_map_yaw, this->now().seconds());
+        if (health_.HasPendingTransition())
+            PublishLocStatus();
+    }
+
     nav_msgs::msg::Odometry baselink2map;
     baselink2map.pose.pose = tf2::toMsg(Isometry3d_baselink2map);
     baselink2map.header.frame_id = "map";
@@ -936,6 +1052,10 @@ void GloabalLocalization::Localization()
 
     loc_initialized_ = true; /// 初始化成功
 
+    /// 健康监测武装：v4.1 从 OK 起跑（启动位姿由 initialpose 人工给定）
+    if (loc_health_enable_)
+        health_.Arm(this->now().seconds());
+
     RCLCPP_INFO(this->get_logger(), "Localization initialization complete, Kalman filters ready");
 
     double fitness = 0;
@@ -987,9 +1107,11 @@ void GloabalLocalization::Localization()
         time_this_loc = std::chrono::high_resolution_clock::now();
         time_diff_loc = std::chrono::duration_cast<std::chrono::microseconds>(time_this_loc - time_last_loc).count() / 1000000.0 + loc_cost / 1000.0;
 
-        if (time_diff_loc < loc_frequence_)
+        /// 健康开启且上一拍被拒时缩短等待（只影响节拍，不改变 ICP 逻辑）
+        const double loc_period_this = loc_health_enable_ ? health_.PeriodHint(loc_frequence_) : loc_frequence_;
+        if (time_diff_loc < loc_period_this)
         {
-            int wait_time = int((loc_frequence_ - time_diff_loc) * 1000);
+            int wait_time = int((loc_period_this - time_diff_loc) * 1000);
             open3d::utility::LogInfo("\n\ntime_this_loc: {}, time_last: {},\ntime_diff: {} s, sleep {} ms",
                                      std::chrono::duration_cast<std::chrono::milliseconds>(time_this_loc.time_since_epoch()).count() / 1000.0,
                                      std::chrono::duration_cast<std::chrono::milliseconds>(time_last_loc.time_since_epoch()).count() / 1000.0, time_diff_loc, wait_time);
@@ -1055,6 +1177,7 @@ void GloabalLocalization::Localization()
 
             lock_mat_odom2map_.lock();
             reg_matrix = mat_odom2map_;
+            const Eigen::Matrix4d reg_matrix_seed = reg_matrix; /// 本拍 ICP 种子（算 innovation 用）
 
             *target = *map_fine_crop;
             open3d::utility::LogInfo("before sample, target size: {}, has normal: {}", target->points_.size(), target->HasNormals() ? "true" : "false");
@@ -1079,6 +1202,8 @@ void GloabalLocalization::Localization()
             {
                 open3d::utility::LogWarning("target submap is empty, robot position may be outside map bounds, skip ICP");
                 lock_mat_odom2map_.unlock();
+                if (loc_health_enable_)
+                    health_.OnAttempt(false, 0.0, 0.0, 0.0, this->now().seconds()); // G1 = reject
                 time_last_loc = std::chrono::high_resolution_clock::now();
                 continue;
             }
@@ -1087,6 +1212,8 @@ void GloabalLocalization::Localization()
             {
                 open3d::utility::LogWarning("source scan is empty, skip ICP");
                 lock_mat_odom2map_.unlock();
+                if (loc_health_enable_)
+                    health_.OnVoid(this->now().seconds()); // G2 = void（不迁移状态）
                 time_last_loc = std::chrono::high_resolution_clock::now();
                 continue;
             }
@@ -1104,11 +1231,24 @@ void GloabalLocalization::Localization()
             loc_fitness_ = eva_result2.fitness_;
             open3d::utility::LogInfo("reg_result.fitness: {}, eva fitness: {}", reg_result2.fitness_, eva_result2.fitness_);
             /// 超过阈值才更新,防止因配准结果有问题而导致定位出问题
-            if (loc_fitness_ > threshold_fitness_)
+            const bool loc_accepted = (loc_fitness_ > threshold_fitness_);
+            if (loc_accepted)
             {
                 mat_odom2map_ = reg_matrix;
+                pose_version_.fetch_add(1);
             }
             lock_mat_odom2map_.unlock();
+
+            /// 健康监测：本拍 attempt 结算（accept/reject），innovation 只记录
+            if (loc_health_enable_)
+            {
+                double innov_m = 0.0;
+                double innov_deg = 0.0;
+                const Eigen::Matrix4d innov = reg_matrix_seed.inverse() * reg_matrix;
+                innov_m = innov.block<3, 1>(0, 3).norm();
+                innov_deg = std::fabs(std::atan2(innov(1, 0), innov(0, 0)) * 180.0 / PI);
+                health_.OnAttempt(loc_accepted, loc_fitness_, innov_m, innov_deg, this->now().seconds());
+            }
 
             // save_path
             if (save_scan_)
@@ -1171,6 +1311,14 @@ void GloabalLocalization::CallbackInitialPose(const geometry_msgs::msg::PoseWith
     mat_baselink2map_ = mat_initialpose_;
     last_loc_ = Eigen::Vector3d(0, 0, -5000); // 强制下一轮重裁 submap
 
+    /// 人工重定位 = 已知真值：位姿版本 +1，健康态回到 OK（此前为 DEGRADED/LOST 时同样解除）
+    pose_version_.fetch_add(1);
+    if (loc_health_enable_)
+    {
+        health_.ForceOk(this->now().seconds(), "initialpose");
+        PublishLocStatus();
+    }
+
     if (loc_initialized_)
     {
         const double new_x = mat_initialpose_(0, 3);
@@ -1203,6 +1351,105 @@ void GloabalLocalization::CallbackInitialPose(const geometry_msgs::msg::PoseWith
                 mat_baselink2odom_snap(0, 3), mat_baselink2odom_snap(1, 3), mat_baselink2odom_snap(2, 3),
                 mat_odom2map_new(0, 3), mat_odom2map_new(1, 3), mat_odom2map_new(2, 3),
                 check(0, 3), check(1, 3), check(2, 3));
+}
+
+void GloabalLocalization::PublishLocStatus()
+{
+    if (!loc_health_enable_)
+        return;
+
+    const double now = this->now().seconds();
+    health_.Evaluate(now);
+
+    /// 迁移事件：立即落日志（DEGRADED=WARN / LOST=ERROR / 回 OK=INFO），并随后发一帧状态
+    const auto transitions = health_.DrainTransitions();
+    for (const auto &tr : transitions)
+    {
+        if (tr.to == loc_health::State::LOST)
+        {
+            RCLCPP_ERROR(this->get_logger(), "[loc_health] %s -> LOST (%s) t=%.3f",
+                         loc_health::StateName(tr.from), tr.reason.c_str(), tr.t);
+        }
+        else if (tr.to == loc_health::State::DEGRADED)
+        {
+            RCLCPP_WARN(this->get_logger(), "[loc_health] %s -> DEGRADED (%s) t=%.3f",
+                        loc_health::StateName(tr.from), tr.reason.c_str(), tr.t);
+        }
+        else
+        {
+            RCLCPP_INFO(this->get_logger(), "[loc_health] %s -> OK (%s) t=%.3f",
+                        loc_health::StateName(tr.from), tr.reason.c_str(), tr.t);
+        }
+    }
+
+    if (!pub_loc_status_)
+        return;
+
+    const loc_health::Snapshot s = health_.Get(now, loc_initialized_, pose_version_.load());
+
+    diagnostic_msgs::msg::DiagnosticArray arr;
+    arr.header.stamp = this->now();
+
+    diagnostic_msgs::msg::DiagnosticStatus st;
+    st.name = "open3d_loc/health";
+    st.hardware_id = "open3d_loc";
+    st.level = loc_health::StateLevel(s.state);
+
+    char head[192];
+    std::snprintf(head, sizeof(head), "%s:%s,fitness=%.3f",
+                  loc_health::StateName(s.state), s.reason.c_str(), s.fitness);
+    st.message = head;
+
+    auto kv = [&st](const std::string &key, const std::string &val)
+    {
+        diagnostic_msgs::msg::KeyValue item;
+        item.key = key;
+        item.value = val;
+        st.values.push_back(item);
+    };
+    auto kv_d = [&](const std::string &key, double v, int prec)
+    {
+        char buf[64];
+        std::snprintf(buf, sizeof(buf), "%.*f", prec, v);
+        kv(key, buf);
+    };
+    auto kv_i = [&](const std::string &key, long long v) { kv(key, std::to_string(v)); };
+
+    kv("state", loc_health::StateName(s.state));
+    kv("reason", s.reason);
+    kv_i("armed", s.armed ? 1 : 0);
+    kv_i("loc_initialized", s.loc_initialized ? 1 : 0);
+    kv_i("data_ok", s.data_ok ? 1 : 0);
+    kv_d("state_age_s", s.state_age_s, 3);
+    kv_d("degraded_hold_s", s.degraded_hold_s, 3);
+    kv_d("fitness", s.fitness, 4);
+    kv_d("fitness_med", s.fitness_med, 4);
+    kv_i("window_samples", s.window_samples);
+    kv_d("accept_rate", s.accept_rate, 4);
+    kv_i("accept_count", s.accept_count);
+    kv_i("reject_count", s.reject_count);
+    kv_i("reject_streak", s.reject_streak);
+    kv_i("accept_streak", s.accept_streak);
+    kv_i("fast_retry_count", s.fast_retry_count);
+    kv_i("last_attempt_rejected", s.last_attempt_rejected ? 1 : 0);
+    kv_d("last_accept_age_s", s.last_accept_age_s, 3);
+    kv_d("innov_m", s.innov_m, 4);
+    kv_d("innov_deg", s.innov_deg, 3);
+    kv_d("odom_travel_m", s.odom_travel_m, 3);
+    kv_d("odom_net_m", s.odom_net_m, 3);
+    kv_d("odom_rot_deg", s.odom_rot_deg, 3);
+    kv_d("odom_jump_m", s.odom_jump_m, 3);
+    kv_d("odom_phys_peak_m", s.odom_phys_peak_m, 3);
+    kv_d("odom_phys_thr_m", s.odom_phys_thr_m, 3);
+    kv_d("odom_speed_mps", s.odom_speed_mps, 3);
+    kv_i("still", s.still ? 1 : 0);
+    kv_i("pose_version", static_cast<long long>(s.pose_version));
+    kv_d("map_T_base_x", s.map_T_base_x, 3);
+    kv_d("map_T_base_y", s.map_T_base_y, 3);
+    kv_d("map_T_base_yaw_deg", s.map_T_base_yaw_deg, 2);
+
+    arr.status.push_back(st);
+    pub_loc_status_->publish(arr);
 }
 
 double GloabalLocalization::ComputeMotionDis(const Eigen::Vector3d &a, const Eigen::Vector3d &b)
