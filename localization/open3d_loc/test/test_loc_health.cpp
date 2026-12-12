@@ -616,3 +616,213 @@ TEST(R1, BudgetResetsOnOk)
     EXPECT_EQ(h.Get(104.4, true, 2).r1_attempts, 0);
     EXPECT_TRUE(h.EvaluateR1(odom, 2, 104.4).ok);
 }
+
+// ============================ R2（有界重定位） ============================
+
+namespace
+{
+// DEGRADED 再连拒 2 次 → reject_streak=4 → LOST
+void PrepareLost(HealthMonitor &h, double &t,
+                 const Eigen::Matrix4d &feed_odom,
+                 const Eigen::Matrix4d &good_odom,
+                 const Eigen::Matrix4d &good_map,
+                 uint64_t good_version = 1)
+{
+    PrepareDegraded(h, t, feed_odom, good_odom, good_map, good_version);
+    h.OnAttempt(false, 0.20, 0.0, 0.0, 101.5);
+    h.OnAttempt(false, 0.20, 0.0, 0.0, 101.6); // streak 4 -> LOST
+    t = 101.6;
+}
+
+Config R2Cfg()
+{
+    Config c = MakeCfg();
+    c.recovery_enable = true;
+    return c;
+}
+} // namespace
+
+// R2 只在 LOST 启动：DEGRADED 是 R1 的地盘
+TEST(R2, RequiresLost)
+{
+    HealthMonitor h;
+    h.Configure(R2Cfg());
+    const Eigen::Matrix4d odom = PoseXY(1.0, 2.0, 0.0);
+    double t = 0.0;
+    PrepareDegraded(h, t, odom, odom, odom);
+    ASSERT_EQ(h.Get(t, true, 1).state, State::DEGRADED);
+    const R2Decision d = h.EvaluateR2(t);
+    EXPECT_FALSE(d.ok);
+    EXPECT_EQ(d.reason, "state_not_lost");
+}
+
+// 恢复梯子开启但 R2 被单独关掉：LOST 也不得启动
+TEST(R2, DisabledBlocks)
+{
+    HealthMonitor h;
+    Config c = R2Cfg();
+    c.r2_enable = false;
+    h.Configure(c);
+    const Eigen::Matrix4d odom = PoseXY(0.0, 0.0, 0.0);
+    double t = 0.0;
+    PrepareLost(h, t, odom, odom, odom);
+    ASSERT_EQ(h.Get(t, true, 1).state, State::LOST);
+    const R2Decision d = h.EvaluateR2(t);
+    EXPECT_FALSE(d.ok);
+    EXPECT_EQ(d.reason, "r2_disabled");
+    EXPECT_FALSE(h.Get(t, true, 1).r2_enabled);
+}
+
+// 运动中不启动重定位：静止窗不成立 -> not_still
+TEST(R2, MovingBlocks)
+{
+    HealthMonitor h;
+    h.Configure(R2Cfg());
+    const Eigen::Matrix4d still = PoseXY(0.0, 0.0, 0.0);
+    double t = 0.0;
+    PrepareLost(h, t, still, still, still);
+    for (int i = 1; i <= 13; ++i)
+        h.OnOdom(0.02 * i, 0.0, 0.0, 0.02 * i, 0.0, 0.0, 101.6 + 0.1 * i);
+    const R2Decision d = h.EvaluateR2(102.9);
+    EXPECT_FALSE(d.ok);
+    EXPECT_EQ(d.reason, "not_still");
+}
+
+// 提交闭环：开始尝试 -> 扣预算置阶段 -> 提交进确认窗 -> 接受一次即确认
+TEST(R2, CommitConfirmFlow)
+{
+    HealthMonitor h;
+    h.Configure(R2Cfg());
+    const Eigen::Matrix4d odom = PoseXY(3.0, -1.0, 0.0);
+    const Eigen::Matrix4d cand_map = PoseXY(3.06, -1.04, 2.0); // 候选 map 位姿（含小偏差）
+    double t = 0.0;
+    PrepareLost(h, t, odom, odom, odom);
+
+    const R2Decision d = h.EvaluateR2(t);
+    ASSERT_TRUE(d.ok) << d.reason;
+    EXPECT_FALSE(d.global);
+    EXPECT_EQ(d.reason, "ok");
+
+    ASSERT_TRUE(h.BeginR2Attempt(false, t));
+    Snapshot s = h.Get(t, true, 2);
+    EXPECT_EQ(s.recovery_stage, "r2_local");
+    EXPECT_EQ(s.r2_local_attempts, 1);
+    EXPECT_EQ(s.r2_global_attempts, 0);
+    EXPECT_EQ(s.r2_block_reason, "running");
+    EXPECT_LT(s.r2_confirm_remaining_s, 0.0); // 未提交前无确认窗
+
+    h.OnR2Committed(cand_map, odom, 2, t + 0.1);
+    s = h.Get(t + 0.1, true, 2);
+    EXPECT_EQ(s.state, State::DEGRADED);
+    EXPECT_EQ(s.recovery_stage, "r2_confirm");
+    EXPECT_EQ(s.r2_block_reason, "committed");
+    EXPECT_NEAR(s.r2_confirm_remaining_s, 6.0, 1e-9);
+    EXPECT_TRUE(h.EvaluateR1(odom, 2, t + 0.1).reason == "r2_confirming");
+
+    // 确认窗内状态已回 DEGRADED（候选待验证），不再启动新的 R2 尝试
+    EXPECT_EQ(h.EvaluateR2(t + 0.2).reason, "state_not_lost");
+    // 一次拒收不确认
+    h.OnR2ConfirmAttempt(false, t + 0.5);
+    EXPECT_EQ(h.Get(t + 0.5, true, 2).recovery_stage, "r2_confirm");
+    // 一次接受即确认
+    h.OnR2ConfirmAttempt(true, t + 0.8);
+    s = h.Get(t + 0.8, true, 2);
+    EXPECT_EQ(s.recovery_stage, "none");
+    EXPECT_EQ(s.r2_block_reason, "confirmed");
+    EXPECT_LT(s.r2_confirm_remaining_s, 0.0);
+    EXPECT_FALSE(h.TakeR2ConfirmFailed());
+}
+
+// 确认窗超时：不确认、不回滚，如实报 NO_CONFIRM 供上层升级
+TEST(R2, ConfirmTimeoutEscalates)
+{
+    HealthMonitor h;
+    h.Configure(R2Cfg());
+    const Eigen::Matrix4d odom = PoseXY(0.0, 0.0, 0.0);
+    double t = 0.0;
+    PrepareLost(h, t, odom, odom, odom);
+    ASSERT_TRUE(h.EvaluateR2(t).ok);
+    ASSERT_TRUE(h.BeginR2Attempt(false, t));
+    h.OnR2Committed(odom, odom, 2, t);
+
+    EXPECT_FALSE(h.TakeR2ConfirmFailed()); // 窗未到
+    Snapshot s = h.Get(t + 5.9, true, 2);
+    EXPECT_EQ(s.recovery_stage, "r2_confirm");
+    EXPECT_NEAR(s.r2_confirm_remaining_s, 0.1, 1e-9);
+
+    h.Evaluate(t + 6.1); // 超时后果在 Evaluate 中结算
+    s = h.Get(t + 6.1, true, 2);
+    EXPECT_EQ(s.recovery_stage, "none");
+    EXPECT_EQ(s.r2_block_reason, "no_confirm");
+    EXPECT_LT(s.r2_confirm_remaining_s, 0.0);
+    EXPECT_TRUE(h.TakeR2ConfirmFailed());
+    EXPECT_FALSE(h.TakeR2ConfirmFailed()); // 只消费一次
+
+    // 仍是 DEGRADED：R2 不重入，后续由 R1/常规 ICP 处理
+    EXPECT_EQ(s.state, State::DEGRADED);
+    EXPECT_EQ(h.EvaluateR2(t + 6.2).reason, "state_not_lost");
+}
+
+// 局部预算 2 次先用；用尽后自动升到全局 1 次；全部用尽才报 exhausted
+TEST(R2, LocalThenGlobalThenExhausted)
+{
+    HealthMonitor h;
+    h.Configure(R2Cfg());
+    const Eigen::Matrix4d odom = PoseXY(0.0, 0.0, 0.0);
+    double t = 0.0;
+    PrepareLost(h, t, odom, odom, odom);
+    FeedStill(h, odom, 101.6, 5); // 持续喂静止 odom 到 102.0，保持新鲜
+
+    R2Decision d = h.EvaluateR2(t);
+    ASSERT_TRUE(d.ok);
+    EXPECT_FALSE(d.global);
+    ASSERT_TRUE(h.BeginR2Attempt(d.global, t));
+    h.OnR2AttemptFailed("fpfh_below_threshold");
+
+    d = h.EvaluateR2(t + 0.1);
+    ASSERT_TRUE(d.ok) << d.reason;
+    EXPECT_FALSE(d.global);
+    ASSERT_TRUE(h.BeginR2Attempt(d.global, t + 0.1));
+
+    d = h.EvaluateR2(t + 0.2); // 局部已用 2 次
+    ASSERT_TRUE(d.ok) << d.reason;
+    EXPECT_TRUE(d.global);
+    EXPECT_EQ(d.reason, "ok");
+    ASSERT_TRUE(h.BeginR2Attempt(true, t + 0.2));
+
+    d = h.EvaluateR2(t + 0.3);
+    EXPECT_FALSE(d.ok);
+    EXPECT_EQ(d.reason, "attempts_exhausted");
+    EXPECT_FALSE(h.BeginR2Attempt(true, t + 0.3));
+
+    Snapshot s = h.Get(t + 0.3, true, 2);
+    EXPECT_EQ(s.r2_local_attempts, 2);
+    EXPECT_EQ(s.r2_global_attempts, 1);
+    EXPECT_EQ(s.recovery_stage, "r2_global");
+    EXPECT_EQ(s.r2_block_reason, "attempts_exhausted");
+}
+
+// 回到 OK 开新 episode：R2 阶段与预算一并重置
+TEST(R2, ResetOnOk)
+{
+    HealthMonitor h;
+    h.Configure(R2Cfg());
+    const Eigen::Matrix4d odom = PoseXY(0.0, 0.0, 0.0);
+    double t = 0.0;
+    PrepareLost(h, t, odom, odom, odom);
+    ASSERT_TRUE(h.BeginR2Attempt(false, t));
+    h.OnR2Committed(odom, odom, 2, t);
+
+    // 3 连接受（fitness > threshold+0.05）回 OK
+    h.OnAttempt(true, 0.95, 0.0, 0.0, t + 0.5);
+    h.OnAttempt(true, 0.95, 0.0, 0.0, t + 1.0);
+    h.OnAttempt(true, 0.95, 0.0, 0.0, t + 1.5);
+    ASSERT_EQ(h.Get(t + 1.5, true, 2).state, State::OK);
+
+    const Snapshot s = h.Get(t + 1.5, true, 2);
+    EXPECT_EQ(s.r2_local_attempts, 0);
+    EXPECT_EQ(s.r2_global_attempts, 0);
+    EXPECT_EQ(s.recovery_stage, "none");
+    EXPECT_EQ(s.r2_block_reason, "not_evaluated");
+    EXPECT_FALSE(h.TakeR2ConfirmFailed());
+}

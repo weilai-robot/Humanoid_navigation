@@ -117,16 +117,43 @@ public:
     /// @brief 2 Hz 健康状态输出 + 迁移事件日志（仅 loc_health_enable=true 时创建）
     void PublishLocStatus();
 
+    /// @brief 恢复梯子调度（plan 附录 B.2）：DEGRADED 先 R1，LOST 才 R2
+    ///        （仅在定位线程调用；两级都自带准入，调度本身不阻塞）
+    void MaybeRunRecovery(double now);
+
     /// @brief R1：静止窗内回 last_good 位姿（仅在定位线程调用）
     void TryRecoveryR1(double now);
 
+    /// @brief R2：有界重定位（粗 FPFH -> 粗 ICP 复核 -> 精 ICP 确认）
+    ///        仅在 LOST + 静止窗启动；局部裁图过小时自动降级为整张粗图
+    void TryRecoveryR2(double now);
+
+    /// @brief R2 取图：以 T_map_base 为心裁 OBB（radius*2 见方、10 m 高）
+    /// @param raw_points 返回裁剪前点数（用于局部->全局降级判据）
+    std::shared_ptr<open3d::geometry::PointCloud> CropMapAround(
+        const std::shared_ptr<open3d::geometry::PointCloud> &map,
+        const Eigen::Matrix4d &T_map_base, double radius_m, int &raw_points);
+
+    /// @brief R2 源点云：扫描按 odom 位姿裁 20x20x10 -> 精体素 -> 限点
+    std::shared_ptr<open3d::geometry::PointCloud> MakeR2Source(
+        const std::shared_ptr<open3d::geometry::PointCloud> &scan,
+        const Eigen::Matrix4d &odom_T_base);
+
+    /// @brief R2 位姿合理性：map->base 绝对直立（≤30°）、候选旋转本身不翻（≤60°）、
+    ///        平移在整图 AABB + margin 内
+    bool R2PoseSane(const Eigen::Matrix4d &map_T_base,
+                    const Eigen::Matrix4d &candidate_map_T_odom,
+                    std::string &why) const;
+
     /// @brief 恢复提交契约（plan §5.7）：版本校验 -> 写 odom2map[两个] -> 版本+1
     ///        -> 重设 KF -> 强制下一轮重裁子图 -> 健康侧登记
+    /// @param is_r2 true = R2 提交（进确认窗、LOST->DEGRADED），false = R1
     /// @return false = 版本已被别的写入者改变，本次放弃
     bool CommitRecoveryPose(const Eigen::Matrix4d &map_T_odom_new,
                             const Eigen::Matrix4d &odom_T_base,
                             const std::string &reason,
-                            uint64_t expected_version, double now);
+                            uint64_t expected_version, double now,
+                            bool is_r2 = false);
 
     /// @brief 调试注错（仅 loc_debug_enable=true 时订阅）：向 odom2map 平移/偏航叠加偏移
     ///        消息 = [dx, dy, dyaw_deg]；不动 pose_version（R1 版本校验才能通过）
@@ -259,6 +286,18 @@ private:
     bool loc_health_enable_ = false;
     /// @brief 恢复梯子 master（默认关闭；即使 loc_health_enable=true 也不恢复）
     bool loc_recovery_enable_ = false;
+    /// @brief R2 配准级阈值（0 输入时在参数解析处替换为启动/常规 ICP 同源阈值）
+    double loc_recovery_r2_fpfh_fitness_ = 0.0;
+    double loc_recovery_r2_icp_fitness_ = 0.0;
+    /// @brief R2 裁图半径：粗图（局部候选）与精图（确认级）
+    double loc_recovery_r2_target_radius_m_ = 30.0;
+    double loc_recovery_r2_fine_radius_m_ = 12.0;
+    /// @brief R2 候选位姿允许逸出整图 AABB 的余量
+    double loc_recovery_r2_map_margin_m_ = 1.0;
+    /// @brief R2 单次尝试软超时（只在配准级之间检查，不抢占 Open3D 调用）
+    double loc_recovery_r2_timeout_s_ = 30.0;
+    /// @brief R2 提交后确认窗（等一次主 ICP 接受；仅用于日志）
+    double loc_recovery_r2_confirm_s_ = 6.0;
     /// @brief 调试注错（默认关闭；仅默认关闭语义下不建订阅）
     bool loc_debug_enable_ = false;
     rclcpp::Subscription<std_msgs::msg::Float64MultiArray>::SharedPtr sub_loc_debug_corrupt_;
@@ -473,6 +512,17 @@ GloabalLocalization::GloabalLocalization() : Node("global_loc_node"),
     this->declare_parameter<double>("loc_recovery_static_hold_s", 1.0);
     this->declare_parameter<double>("loc_recovery_static_path_m", 0.10);
     this->declare_parameter<int>("loc_recovery_static_min_samples", 8);
+    // ---- R2：有界重定位（仅 LOST 起步；粗 FPFH -> 粗 ICP 复核 -> 精 ICP 确认）----
+    this->declare_parameter<bool>("loc_recovery_r2_enable", true);
+    this->declare_parameter<double>("loc_recovery_r2_fpfh_fitness", 0.0); // 0 => threshold_fitness_init
+    this->declare_parameter<double>("loc_recovery_r2_icp_fitness", 0.0);  // 0 => threshold_fitness
+    this->declare_parameter<double>("loc_recovery_r2_target_radius_m", 30.0);
+    this->declare_parameter<double>("loc_recovery_r2_fine_radius_m", 12.0);
+    this->declare_parameter<double>("loc_recovery_r2_confirm_s", 6.0);
+    this->declare_parameter<int>("loc_recovery_r2_local_attempts", 2);
+    this->declare_parameter<int>("loc_recovery_r2_global_attempts", 1);
+    this->declare_parameter<double>("loc_recovery_r2_timeout_s", 30.0);
+    this->declare_parameter<double>("loc_recovery_r2_map_margin_m", 1.0);
     this->declare_parameter<bool>("loc_debug_enable", false);
 
     this->get_parameter("loc_health_enable", health_cfg.enable);
@@ -508,8 +558,40 @@ GloabalLocalization::GloabalLocalization() : Node("global_loc_node"),
     this->get_parameter("loc_recovery_static_hold_s", health_cfg.static_hold_s);
     this->get_parameter("loc_recovery_static_path_m", health_cfg.static_path_m);
     this->get_parameter("loc_recovery_static_min_samples", health_cfg.static_min_samples);
+    this->get_parameter("loc_recovery_r2_enable", health_cfg.r2_enable);
+    this->get_parameter("loc_recovery_r2_fpfh_fitness", loc_recovery_r2_fpfh_fitness_);
+    this->get_parameter("loc_recovery_r2_icp_fitness", loc_recovery_r2_icp_fitness_);
+    this->get_parameter("loc_recovery_r2_target_radius_m", loc_recovery_r2_target_radius_m_);
+    this->get_parameter("loc_recovery_r2_fine_radius_m", loc_recovery_r2_fine_radius_m_);
+    this->get_parameter("loc_recovery_r2_confirm_s", health_cfg.r2_confirm_s);
+    this->get_parameter("loc_recovery_r2_local_attempts", health_cfg.r2_local_attempts);
+    this->get_parameter("loc_recovery_r2_global_attempts", health_cfg.r2_global_attempts);
+    this->get_parameter("loc_recovery_r2_timeout_s", health_cfg.r2_timeout_s);
+    this->get_parameter("loc_recovery_r2_map_margin_m", loc_recovery_r2_map_margin_m_);
     this->get_parameter("loc_debug_enable", loc_debug_enable_);
     health_cfg.recovery_enable = loc_recovery_enable_;
+
+    // R2 参数兜底：0 = 沿用与启动/常规 ICP 同源的阈值（避免两套阈值漂移）；
+    // 半径/次数/时限给下限，防止配置错误把恢复梯子降级成空操作。
+    if (loc_recovery_r2_fpfh_fitness_ <= 0.0)
+        loc_recovery_r2_fpfh_fitness_ = threshold_fitness_init_;
+    if (loc_recovery_r2_icp_fitness_ <= 0.0)
+        loc_recovery_r2_icp_fitness_ = threshold_fitness_;
+    loc_recovery_r2_fpfh_fitness_ = std::min(1.0, loc_recovery_r2_fpfh_fitness_);
+    loc_recovery_r2_icp_fitness_ = std::min(1.0, loc_recovery_r2_icp_fitness_);
+    loc_recovery_r2_target_radius_m_ = std::max(5.0, loc_recovery_r2_target_radius_m_);
+    loc_recovery_r2_fine_radius_m_ = std::max(4.0, loc_recovery_r2_fine_radius_m_);
+    loc_recovery_r2_map_margin_m_ = std::max(0.0, loc_recovery_r2_map_margin_m_);
+    if (health_cfg.r2_local_attempts < 0)
+        health_cfg.r2_local_attempts = 0;
+    if (health_cfg.r2_global_attempts < 0)
+        health_cfg.r2_global_attempts = 0;
+    if (health_cfg.r2_confirm_s < 1.0)
+        health_cfg.r2_confirm_s = 1.0;
+    if (health_cfg.r2_timeout_s < 5.0)
+        health_cfg.r2_timeout_s = 5.0;
+    loc_recovery_r2_timeout_s_ = health_cfg.r2_timeout_s;
+    loc_recovery_r2_confirm_s_ = health_cfg.r2_confirm_s;
 
     // 恢复隐含要求健康状态机在跑：loc_recovery_enable=true 时即使
     // loc_health_enable=false 也启用健康监测（否则 R1 没有准入信号）。
@@ -566,6 +648,15 @@ GloabalLocalization::GloabalLocalization() : Node("global_loc_node"),
                     health_cfg.r1_max_attempts, health_cfg.r1_min_interval_s,
                     health_cfg.static_speed_mps, health_cfg.static_hold_s,
                     health_cfg.static_path_m, health_cfg.static_min_samples);
+        RCLCPP_WARN(this->get_logger(),
+                    "loc recovery R2 %s: attempts local=%d global=%d confirm=%.1fs "
+                    "timeout=%.1fs fpfh>%.2f icp>%.2f crop=%.0fm/%.0fm margin=%.1fm",
+                    (loc_recovery_enable_ && health_cfg.r2_enable) ? "enabled" : "disabled",
+                    health_cfg.r2_local_attempts, health_cfg.r2_global_attempts,
+                    health_cfg.r2_confirm_s, health_cfg.r2_timeout_s,
+                    loc_recovery_r2_fpfh_fitness_, loc_recovery_r2_icp_fitness_,
+                    loc_recovery_r2_target_radius_m_, loc_recovery_r2_fine_radius_m_,
+                    loc_recovery_r2_map_margin_m_);
     }
     else
     {
@@ -1208,10 +1299,11 @@ void GloabalLocalization::Localization()
         }
         auto loc_s = std::chrono::high_resolution_clock::now(); /// 开始定位计时
 
-        /// 恢复梯子 R1：每拍 ICP 前尝试一次（准入全部在 health 内判定；
-        /// 只在定位线程执行提交，避免与 ICP/initialpose 的写序竞争）
+        /// 恢复梯子：每拍 ICP 前尝试一次（准入全部在 health 内判定；
+        /// 只在定位线程执行提交，避免与 ICP/initialpose 的写序竞争）。
+        /// DEGRADED 走 R1（回 last_good）；LOST 走 R2（有界重定位，会阻塞数秒）。
         if (loc_health_enable_ && loc_recovery_enable_)
-            TryRecoveryR1(this->now().seconds());
+            MaybeRunRecovery(this->now().seconds());
 
         lock_scan_.lock();
         if (pcd_scan_cur_->IsEmpty())
@@ -1338,6 +1430,8 @@ void GloabalLocalization::Localization()
                 innov_m = innov.block<3, 1>(0, 3).norm();
                 innov_deg = std::fabs(std::atan2(innov(1, 0), innov(0, 0)) * 180.0 / PI);
                 health_.OnAttempt(loc_accepted, loc_fitness_, innov_m, innov_deg, this->now().seconds());
+                /// R2 确认窗：提交后的第一次主 ICP 接受即为“候选被上游验证”
+                health_.OnR2ConfirmAttempt(loc_accepted, this->now().seconds());
                 if (loc_accepted)
                 {
                     /// last_good = 本拍接受后的 map 位姿（R1 唯一可信回退点）
@@ -1458,6 +1552,14 @@ void GloabalLocalization::PublishLocStatus()
     const double now = this->now().seconds();
     health_.Evaluate(now);
 
+    /// R2 提交后确认窗超时：候选位姿没被主 ICP 接受，如实升级为恢复失败
+    if (health_.TakeR2ConfirmFailed())
+    {
+        RCLCPP_ERROR(this->get_logger(),
+                     "[loc_health] RECOVERY_FAIL(NO_CONFIRM) R2 提交位姿在 %.1f s 窗内未被 ICP 接受，升级恢复失败",
+                     loc_recovery_r2_confirm_s_);
+    }
+
     /// 迁移事件：立即落日志（DEGRADED=WARN / LOST=ERROR / 回 OK=INFO），并随后发一帧状态
     const auto transitions = health_.DrainTransitions();
     for (const auto &tr : transitions)
@@ -1555,6 +1657,14 @@ void GloabalLocalization::PublishLocStatus()
     kv_d("last_r1_age_s", s.last_r1_age_s, 3);
     kv("r1_block_reason", s.r1_block_reason);
 
+    /// 恢复梯子（R2）可观测字段：有界重定位的档位、预算、确认窗与阻塞原因
+    kv_i("r2_enabled", s.r2_enabled ? 1 : 0);
+    kv("recovery_stage", s.recovery_stage);
+    kv_i("r2_local_attempts", s.r2_local_attempts);
+    kv_i("r2_global_attempts", s.r2_global_attempts);
+    kv_d("r2_confirm_remaining_s", s.r2_confirm_remaining_s, 2);
+    kv("r2_block_reason", s.r2_block_reason);
+
     arr.status.push_back(st);
     pub_loc_status_->publish(arr);
 }
@@ -1585,7 +1695,8 @@ void GloabalLocalization::TryRecoveryR1(double now)
 bool GloabalLocalization::CommitRecoveryPose(const Eigen::Matrix4d &map_T_odom_new,
                                              const Eigen::Matrix4d &odom_T_base,
                                              const std::string &reason,
-                                             uint64_t expected_version, double now)
+                                             uint64_t expected_version, double now,
+                                             bool is_r2)
 {
     /// 提交契约（plan §5.7）：版本校验 -> 写两个 odom2map -> 派生 baselink2map
     /// -> 版本 +1 -> KF 重锚 -> 强制下一拍重裁子图 -> 健康侧登记。
@@ -1619,8 +1730,13 @@ bool GloabalLocalization::CommitRecoveryPose(const Eigen::Matrix4d &map_T_odom_n
     /// 哨兵：下一拍定位循环必定判定“需要重裁子图”，恢复立即生效而非等机器人走动
     last_loc_ = Eigen::Vector3d(0, 0, -5000);
 
-    /// 健康侧登记：R1 计数、last_good 换成新位姿、清连续拒收与 odom 基准
-    health_.OnRecoveryCommitted(map_T_base_new, odom_T_base, new_version, now);
+    /// 健康侧登记：last_good 换成新位姿、清连续拒收与 odom 基准。
+    /// R1 = 「回已知好的位姿」，次数记在 R1 预算；R2 = 「有界重定位」，
+    /// 提交后进入确认窗（等一次主 ICP 接受），LOST -> DEGRADED，不扣 R1 预算。
+    if (is_r2)
+        health_.OnR2Committed(map_T_base_new, odom_T_base, new_version, now);
+    else
+        health_.OnRecoveryCommitted(map_T_base_new, odom_T_base, new_version, now);
 
     RCLCPP_WARN(this->get_logger(),
                 "[loc_recovery] %s commit: map_T_base=[%.3f %.3f %.3f yaw=%.1fdeg] "
@@ -1631,6 +1747,353 @@ bool GloabalLocalization::CommitRecoveryPose(const Eigen::Matrix4d &map_T_odom_n
                 odom_T_base(0, 3), odom_T_base(1, 3),
                 (unsigned long long)expected_version, (unsigned long long)new_version);
     return true;
+}
+
+void GloabalLocalization::MaybeRunRecovery(double now)
+{
+    /// 顺序：先 R1（便宜、幂等），R1 没提交再评估 R2。
+    /// R1 提交后状态保持 DEGRADED，R2 的「只在 LOST」准入自然挡住同拍重复恢复。
+    TryRecoveryR1(now);
+    TryRecoveryR2(now);
+}
+
+std::shared_ptr<open3d::geometry::PointCloud> GloabalLocalization::CropMapAround(
+    const std::shared_ptr<open3d::geometry::PointCloud> &map,
+    const Eigen::Matrix4d &T_map_base, double radius_m, int &raw_points)
+{
+    raw_points = 0;
+    if (!map || map->IsEmpty())
+        return std::make_shared<open3d::geometry::PointCloud>();
+
+    open3d::geometry::OrientedBoundingBox obb;
+    obb.center_ = T_map_base.block<3, 1>(0, 3);
+    obb.R_ = T_map_base.block<3, 3>(0, 0);
+    obb.extent_ = Eigen::Vector3d(2.0 * radius_m, 2.0 * radius_m, 10.0);
+    raw_points = static_cast<int>(map->points_.size());
+    return std::make_shared<open3d::geometry::PointCloud>(*map->Crop(obb));
+}
+
+std::shared_ptr<open3d::geometry::PointCloud> GloabalLocalization::MakeR2Source(
+    const std::shared_ptr<open3d::geometry::PointCloud> &scan,
+    const Eigen::Matrix4d &odom_T_base)
+{
+    if (!scan || scan->IsEmpty())
+        return std::make_shared<open3d::geometry::PointCloud>();
+
+    /// 与常规 ICP 的 source 同口径：odom 系下以机身为心裁 20x20x10（遮挡/杂点先切掉），
+    /// 再用精体素降采样 + 限点，保证 R2 重定位的耗时与常规 ICP 同量级。
+    open3d::geometry::OrientedBoundingBox obb;
+    obb.center_ = odom_T_base.block<3, 1>(0, 3);
+    obb.R_ = odom_T_base.block<3, 3>(0, 0);
+    obb.extent_ = Eigen::Vector3d(20.0, 20.0, 10.0);
+
+    auto source = std::make_shared<open3d::geometry::PointCloud>(*scan->Crop(obb));
+    if (source->IsEmpty())
+        return source;
+    source = source->VoxelDownSample(voxelsize_fine_);
+    if (source && source->points_.size() > static_cast<size_t>(maxpoints_source_))
+        source = source->RandomDownSample(double(maxpoints_source_) / source->points_.size());
+    return source;
+}
+
+bool GloabalLocalization::R2PoseSane(const Eigen::Matrix4d &map_T_base,
+                                     const Eigen::Matrix4d &candidate_map_T_odom,
+                                     std::string &why) const
+{
+    /// 室内地面导航的几何先验：map 与 odom 都是 Z 朝上。
+    /// 1) 候选给出的机身绝对姿态必须近似直立（挡掉翻过来的高分假峰）；
+    /// 2) 候选 map_T_odom 自身的 roll/pitch 不得超过 60°（挡掉“斜着贴上墙”的解）；
+    /// 3) 候选机身位置必须落在整图 AABB 外扩 margin 之内（不把位姿送到图外）。
+    auto rp_deg = [](const Eigen::Matrix3d &R, double &roll, double &pitch) {
+        roll = std::atan2(R(2, 1), R(2, 2)) * 180.0 / PI;
+        const double s = std::max(-1.0, std::min(1.0, -R(2, 0)));
+        pitch = std::asin(s) * 180.0 / PI;
+    };
+
+    double roll = 0.0, pitch = 0.0;
+    rp_deg(map_T_base.block<3, 3>(0, 0), roll, pitch);
+    if (std::fabs(roll) > max_init_roll_deg_ || std::fabs(pitch) > max_init_pitch_deg_)
+    {
+        why = "not_upright(roll=" + std::to_string(roll) + ",pitch=" + std::to_string(pitch) + ")";
+        return false;
+    }
+
+    rp_deg(candidate_map_T_odom.block<3, 3>(0, 0), roll, pitch);
+    if (std::fabs(roll) > 60.0 || std::fabs(pitch) > 60.0)
+    {
+        why = "candidate_rotated(roll=" + std::to_string(roll) + ",pitch=" + std::to_string(pitch) + ")";
+        return false;
+    }
+
+    if (!pcd_map_ori_ || pcd_map_ori_->IsEmpty())
+    {
+        why = "no_map";
+        return false;
+    }
+    const open3d::geometry::AxisAlignedBoundingBox aabb = pcd_map_ori_->GetAxisAlignedBoundingBox();
+    const Eigen::Vector3d p = map_T_base.block<3, 1>(0, 3);
+    const double margin = loc_recovery_r2_map_margin_m_;
+    if (p.x() < aabb.min_bound_.x() - margin || p.x() > aabb.max_bound_.x() + margin ||
+        p.y() < aabb.min_bound_.y() - margin || p.y() > aabb.max_bound_.y() + margin)
+    {
+        why = "outside_map";
+        return false;
+    }
+    return true;
+}
+
+void GloabalLocalization::TryRecoveryR2(double now)
+{
+    /// 三件事按顺序决定能不能启动：
+    /// 1) health 准入：只在 LOST + 静止窗 + 恢复开关打开时成立（DEGRADED 归 R1）；
+    /// 2) 快照：odom 位姿 / 版本 / 当前 map_T_odom / 扫描，之后整次重定位都用这份快照，
+    ///    避免长耗时配准期间主循环把种子改写；
+    /// 3) 预算：开始配准前扣一次（失败也算一次尝试），局部先用、用尽才升全局。
+    const loc_health::R2Decision d = health_.EvaluateR2(now);
+    if (!d.ok)
+        return;
+
+    const Eigen::Matrix4d odom_T_base = mat_baselink2odom_;
+    const uint64_t ver = pose_version_.load();
+
+    Eigen::Matrix4d map_T_odom0 = Eigen::Matrix4d::Identity();
+    {
+        std::lock_guard<std::mutex> lk(lock_mat_odom2map_);
+        map_T_odom0 = mat_odom2map_;
+    }
+    const Eigen::Matrix4d map_T_base0 = map_T_odom0 * odom_T_base;
+
+    std::shared_ptr<open3d::geometry::PointCloud> scan(new open3d::geometry::PointCloud);
+    {
+        std::lock_guard<std::mutex> lk(lock_scan_);
+        if (pcd_scan_cur_->IsEmpty())
+        {
+            health_.OnR2AttemptFailed("no_scan");
+            return;
+        }
+        *scan = *pcd_scan_cur_;
+    }
+
+    std::shared_ptr<open3d::geometry::PointCloud> source = MakeR2Source(scan, odom_T_base);
+    if (!source || source->points_.size() < 100)
+    {
+        /// 扫描本身太小不扣预算：这是数据问题，不是“重定位试过一次”
+        health_.OnR2AttemptFailed("source_too_small");
+        return;
+    }
+
+    bool mode_global = d.global;
+    if (!health_.BeginR2Attempt(mode_global, now))
+        return;
+
+    const double t_start = this->now().seconds();
+    auto timed_out = [&]() { return (this->now().seconds() - t_start) > loc_recovery_r2_timeout_s_; };
+    auto fail = [&](const std::string &reason) {
+        health_.OnR2AttemptFailed(reason);
+        RCLCPP_WARN(this->get_logger(),
+                    "[loc_recovery] R2 %s attempt failed: %s (elapsed %.1fs)",
+                    mode_global ? "GLOBAL" : "LOCAL", reason.c_str(),
+                    this->now().seconds() - t_start);
+    };
+
+    RCLCPP_WARN(this->get_logger(),
+                "[loc_recovery] R2 %s start: source=%zu pts, seed map_T_base=[%.2f %.2f %.1fdeg]",
+                mode_global ? "GLOBAL" : "LOCAL", source->points_.size(),
+                map_T_base0(0, 3), map_T_base0(1, 3),
+                std::atan2(map_T_base0(1, 0), map_T_base0(0, 0)) * 180.0 / PI);
+
+    // ---- 粗图目标：局部以当前位姿为心裁图；裁出来太小（或本来走全局）就用整张粗图 ----
+    std::shared_ptr<open3d::geometry::PointCloud> target;
+    if (!mode_global)
+    {
+        int raw_points = 0;
+        target = CropMapAround(pcd_map_coarse_, map_T_base0,
+                               loc_recovery_r2_target_radius_m_, raw_points);
+        if (target->points_.size() < 5000)
+        {
+            RCLCPP_WARN(this->get_logger(),
+                        "[loc_recovery] R2 local crop too small (%zu pts from %d), fallback to full coarse map",
+                        target->points_.size(), raw_points);
+            mode_global = true;
+        }
+    }
+    if (mode_global)
+        target = std::make_shared<open3d::geometry::PointCloud>(*pcd_map_coarse_);
+    if (target->points_.size() > static_cast<size_t>(maxpoints_target_))
+        target = target->RandomDownSample(double(maxpoints_target_) / target->points_.size());
+
+    if (target->IsEmpty())
+    {
+        fail("target_empty");
+        return;
+    }
+
+    /// FPFH 的距离域和体素域要保持一致：跟启动全局搜索一样取 max(voxelsize_fine_, 0.2)
+    const float reg_voxel = static_cast<float>(voxelsize_fine_ > 0.2 ? voxelsize_fine_ : 0.2);
+    const double verify_max_trans_m = 0.5;
+    const double verify_max_yaw_rad = 15.0 * PI / 180.0;
+
+    // ---- 级 A：粗图 FPFH（全局搜索），门限 = 启动同源阈值 ----
+    pcd_tools::Open3dRegistration reg_a;
+    reg_a.source_ori = source;
+    reg_a.target_ori = target;
+    reg_a.initial_matrix = map_T_odom0; // odom->map 的当前估计（source 在 odom 系）
+    reg_a.voxel_size = reg_voxel;
+    reg_a.icp_method = 1;
+    reg_a.icp_iteration = 50;
+    reg_a.use_fpfh = true;
+    reg_a.use_icp = true;
+    const bool a_ok = reg_a.RegistrationPipeline();
+    const double fit_a = a_ok ? reg_a.overlap : 0.0;
+    const Eigen::Matrix4d M_a = reg_a.GetFinalMatrix();
+    RCLCPP_INFO(this->get_logger(),
+                "[loc_recovery] R2 A(FPFH): ok=%d fitness=%.3f gate=%.3f cost=%.0f ms",
+                (int)a_ok, fit_a, loc_recovery_r2_fpfh_fitness_,
+                (this->now().seconds() - t_start) * 1000.0);
+
+    if (timed_out())
+    {
+        fail("timeout_after_fpfh");
+        return;
+    }
+    if (!a_ok || fit_a <= loc_recovery_r2_fpfh_fitness_)
+    {
+        fail("fpfh_below_threshold");
+        return;
+    }
+
+    // ---- 级 B：粗图 ICP-only 复核（不做全局重搜），排除 FPFH 抬起来的假峰 ----
+    pcd_tools::Open3dRegistration reg_b;
+    reg_b.source_ori = source;
+    reg_b.target_ori = target;
+    reg_b.initial_matrix = M_a;
+    reg_b.voxel_size = reg_voxel;
+    reg_b.icp_method = 1;
+    reg_b.icp_iteration = 50;
+    reg_b.use_fpfh = false;
+    reg_b.use_icp = true;
+    const bool b_ok = reg_b.RegistrationPipeline();
+    const double fit_b = b_ok ? reg_b.overlap : 0.0;
+    const Eigen::Matrix4d M_b = reg_b.GetFinalMatrix();
+    RCLCPP_INFO(this->get_logger(),
+                "[loc_recovery] R2 B(ICP verify): ok=%d fitness=%.3f gate=%.3f cost=%.0f ms",
+                (int)b_ok, fit_b, loc_recovery_r2_icp_fitness_,
+                (this->now().seconds() - t_start) * 1000.0);
+
+    if (!b_ok || fit_b <= loc_recovery_r2_icp_fitness_)
+    {
+        fail("icp_verify_below_threshold");
+        return;
+    }
+
+    {
+        const Eigen::Matrix4d delta = M_a.inverse() * M_b;
+        const double dist_xy = std::hypot(delta(0, 3), delta(1, 3));
+        const double yaw_delta = std::atan2(delta(1, 0), delta(0, 0));
+        if (dist_xy > verify_max_trans_m || std::fabs(yaw_delta) > verify_max_yaw_rad)
+        {
+            char buf[128];
+            std::snprintf(buf, sizeof(buf), "verify_pose_jump(dxy=%.2fm,yaw=%.1fdeg)",
+                          dist_xy, yaw_delta * 180.0 / PI);
+            fail(buf);
+            return;
+        }
+    }
+
+    if (timed_out())
+    {
+        fail("timeout_after_verify");
+        return;
+    }
+
+    // ---- 级 C：精图 ICP 确认（A2 精度保证）：只有精图 + 精体素评分的候选才算数 ----
+    const Eigen::Matrix4d map_T_base_b = M_b * odom_T_base;
+    int raw_fine = 0;
+    std::shared_ptr<open3d::geometry::PointCloud> target_fine =
+        CropMapAround(pcd_map_fine_, map_T_base_b, loc_recovery_r2_fine_radius_m_, raw_fine);
+    if (target_fine->IsEmpty())
+    {
+        fail("fine_crop_empty");
+        return;
+    }
+    if (target_fine->points_.size() > static_cast<size_t>(maxpoints_target_))
+        target_fine = target_fine->RandomDownSample(double(maxpoints_target_) / target_fine->points_.size());
+
+    pcd_tools::Open3dRegistration reg_c;
+    reg_c.source_ori = source;
+    reg_c.target_ori = target_fine;
+    reg_c.initial_matrix = M_b;
+    reg_c.voxel_size = static_cast<float>(voxelsize_fine_);
+    reg_c.icp_method = 1;
+    reg_c.icp_iteration = 30;
+    reg_c.use_fpfh = false;
+    reg_c.use_icp = true;
+    const bool c_ok = reg_c.RegistrationPipeline();
+    const Eigen::Matrix4d M_c = reg_c.GetFinalMatrix();
+    /// 与常规 ICP 验收同口径：voxelsize_fine_*4 的 overlap 对 threshold_fitness_
+    const auto ev_c = open3d::pipelines::registration::EvaluateRegistration(
+        *source, *target_fine, voxelsize_fine_ * 4, M_c);
+    const double fit_c = c_ok ? ev_c.fitness_ : 0.0;
+    RCLCPP_INFO(this->get_logger(),
+                "[loc_recovery] R2 C(fine ICP): ok=%d fitness=%.3f gate=%.3f crop=%zu/%d cost=%.0f ms",
+                (int)c_ok, fit_c, threshold_fitness_, target_fine->points_.size(), raw_fine,
+                (this->now().seconds() - t_start) * 1000.0);
+
+    if (!c_ok || fit_c <= threshold_fitness_)
+    {
+        fail("fine_below_threshold");
+        return;
+    }
+
+    {
+        const Eigen::Matrix4d delta = M_b.inverse() * M_c;
+        const double dist_xy = std::hypot(delta(0, 3), delta(1, 3));
+        const double yaw_delta = std::atan2(delta(1, 0), delta(0, 0));
+        if (dist_xy > verify_max_trans_m || std::fabs(yaw_delta) > verify_max_yaw_rad)
+        {
+            char buf[128];
+            std::snprintf(buf, sizeof(buf), "fine_pose_jump(dxy=%.2fm,yaw=%.1fdeg)",
+                          dist_xy, yaw_delta * 180.0 / PI);
+            fail(buf);
+            return;
+        }
+    }
+
+    if (timed_out())
+    {
+        fail("timeout_after_fine");
+        return;
+    }
+
+    const Eigen::Matrix4d map_T_base_final = M_c * odom_T_base;
+    std::string why;
+    if (!R2PoseSane(map_T_base_final, M_c, why))
+    {
+        fail("pose_insane:" + why);
+        return;
+    }
+
+    /// 判定到提交之间可能被别的写入者（ICP 接受 / initialpose）改版本：放弃本次
+    if (pose_version_.load() != ver)
+    {
+        fail("version_changed");
+        return;
+    }
+
+    if (!CommitRecoveryPose(M_c, odom_T_base, mode_global ? "R2_GLOBAL" : "R2_LOCAL",
+                            ver, now, /*is_r2=*/true))
+    {
+        health_.OnR2AttemptFailed("commit_version_changed");
+        return;
+    }
+
+    RCLCPP_WARN(this->get_logger(),
+                "[loc_recovery] R2 %s done in %.1fs: map_T_base=[%.3f %.3f yaw=%.1fdeg] "
+                "fitness A=%.3f B=%.3f C=%.3f (confirm window %.1fs)",
+                mode_global ? "GLOBAL" : "LOCAL", this->now().seconds() - t_start,
+                map_T_base_final(0, 3), map_T_base_final(1, 3),
+                std::atan2(map_T_base_final(1, 0), map_T_base_final(0, 0)) * 180.0 / PI,
+                fit_a, fit_b, fit_c, loc_recovery_r2_confirm_s_);
 }
 
 void GloabalLocalization::CallbackDebugCorruptPose(const std_msgs::msg::Float64MultiArray::SharedPtr msg)

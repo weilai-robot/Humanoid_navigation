@@ -113,6 +113,13 @@ struct Config
     double r1_min_interval_s = 1.5;    // 两次 R1 提交最小间隔
     double r1_odom_fresh_s = 0.5;      // odom 数据新鲜度（静止判据依赖它）
 
+    // R2：有界重定位（只在 LOST + 静止窗启动；顺序梯 粗 FPFH → 粗 ICP 复核 → 精 ICP 确认）
+    bool r2_enable = true;
+    int r2_local_attempts = 2;         // 局部尝试上限（以当前位姿为心裁粗图）
+    int r2_global_attempts = 1;        // 全局尝试上限（整张粗图；局部裁图过小时自动降级过来）
+    double r2_confirm_s = 6.0;         // 提交后等一次 ICP 接受的确认窗
+    double r2_timeout_s = 30.0;        // 单次尝试软超时（级间检查，不抢占 Open3D 调用）
+
     // 静止窗（R1 准入；速度取 1.0 s 窗，路程/样本数取 static_hold_s 窗）
     double static_speed_mps = 0.05;
     double static_hold_s = 1.0;
@@ -167,6 +174,14 @@ struct Snapshot
     bool recovering = false;
     std::string r1_block_reason = "not_evaluated";
 
+    // 恢复梯子（R2）：仅 LOST 启动；成功提交后进入确认窗（r2_confirm）
+    bool r2_enabled = false;
+    std::string recovery_stage = "none"; // none | r2_local | r2_global | r2_confirm
+    int r2_local_attempts = 0;
+    int r2_global_attempts = 0;
+    double r2_confirm_remaining_s = -1.0;
+    std::string r2_block_reason = "not_evaluated";
+
     double map_T_base_x = 0.0;
     double map_T_base_y = 0.0;
     double map_T_base_yaw_deg = 0.0;
@@ -186,6 +201,14 @@ struct R1Decision
     bool ok = false;
     std::string reason = "not_evaluated";
     Eigen::Matrix4d map_T_odom = Eigen::Matrix4d::Identity();
+};
+
+/// @brief R2 判决：ok 时 global 表示本次应走整张粗图（局部预算已用尽）
+struct R2Decision
+{
+    bool ok = false;
+    bool global = false;
+    std::string reason = "not_evaluated";
 };
 
 class HealthMonitor
@@ -217,6 +240,7 @@ public:
         r1_attempts_ = 0;
         last_r1_t_ = -1e9;
         last_r1_reason_ = "not_evaluated";
+        ResetR2Locked();
         samples_.clear();
         odom_hist_.clear();
         jump_hist_.clear();
@@ -246,6 +270,7 @@ public:
         r1_attempts_ = 0;
         last_r1_t_ = -1e9;
         last_r1_reason_ = "not_evaluated";
+        ResetR2Locked();
         has_ref_ = false; // 下一次 odom 重设 travel 基准
         samples_.clear();
     }
@@ -425,6 +450,10 @@ public:
             return deny("recovery_disabled");
         if (!cfg_.r1_enable)
             return deny("r1_disabled");
+        // R2 提交后的确认窗里，R1 不得再用新 last_good 抢先提交一次：
+        // 候选位姿等主 ICP 判定（确认/超时升级）后再恢复常规恢复流程。
+        if (r2_confirming_)
+            return deny("r2_confirming");
         if (!has_good_)
             return deny("no_last_good");
         if (!has_odom_ || now - last_odom_t_ > cfg_.r1_odom_fresh_s)
@@ -486,6 +515,149 @@ public:
         travel_since_ref_ = 0.0;
     }
 
+    /// @brief R2 准入（不改定位状态；只记录最近一次判决原因供 /loc_status）
+    ///
+    /// R2 是「真实移动后 last_good 已不是答案」时的有界重定位，所以刻意不检查
+    /// last_good 年龄与 odom 净位移（那两条正是 R1 的地盘）。只要求：
+    ///   - LOST（DEGRADED 先由 R1/常规 ICP 处理；R1 在真实移动下会自己让位）
+    ///   - 恢复梯子 + R2 开启、当前不在确认窗
+    ///   - odom 新鲜、静止（运动中不启动重定位，避免把运动模糊吃进配准）
+    ///   - 局部/全局预算至少剩一项；局部先用，用尽后才升到全局
+    R2Decision EvaluateR2(double now)
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        R2Decision d;
+        auto deny = [&](const char *r)
+        {
+            d.reason = r;
+            last_r2_reason_ = r;
+            return d;
+        };
+
+        if (!cfg_.enable)
+            return deny("disabled");
+        if (!armed_)
+            return deny("unarmed");
+        if (state_ != State::LOST)
+            return deny("state_not_lost");
+        if (!cfg_.recovery_enable)
+            return deny("recovery_disabled");
+        if (!cfg_.r2_enable)
+            return deny("r2_disabled");
+        if (r2_confirming_)
+            return deny("confirming");
+        if (!has_odom_ || now - last_odom_t_ > cfg_.r1_odom_fresh_s)
+            return deny("odom_stale");
+        if (!still_)
+            return deny("not_still");
+
+        const int local_left = cfg_.r2_local_attempts - r2_local_attempts_;
+        const int global_left = cfg_.r2_global_attempts - r2_global_attempts_;
+        if (local_left <= 0 && global_left <= 0)
+            return deny("attempts_exhausted");
+
+        d.ok = true;
+        d.global = (local_left <= 0);
+        d.reason = "ok";
+        last_r2_reason_ = d.global ? "ok_global" : "ok_local";
+        return d;
+    }
+
+    /// @brief 扣一次 R2 预算并置阶段；返回 false 表示预算已尽/状态不允许
+    bool BeginR2Attempt(bool global, double now)
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (!armed_ || state_ != State::LOST || r2_confirming_)
+            return false;
+        if (global)
+        {
+            if (r2_global_attempts_ >= cfg_.r2_global_attempts)
+                return false;
+            ++r2_global_attempts_;
+            r2_stage_ = "r2_global";
+        }
+        else
+        {
+            if (r2_local_attempts_ >= cfg_.r2_local_attempts)
+                return false;
+            ++r2_local_attempts_;
+            r2_stage_ = "r2_local";
+        }
+        last_r2_t_ = now;
+        last_r2_reason_ = "running";
+        return true;
+    }
+
+    /// @brief 一次 R2 尝试失败（任一配准级被拒/超时）：清阶段，保持 LOST 等下一次
+    void OnR2AttemptFailed(const std::string &reason)
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        r2_stage_ = "none";
+        last_r2_reason_ = reason;
+    }
+
+    /// @brief R2 提交成功：LOST → DEGRADED 并进入确认窗
+    ///
+    /// 不扣 R1 预算，也不把状态直接置 OK：候选位姿要等主 ICP 真正接受一次
+    /// （OnR2ConfirmAttempt）才确认。确认窗超时由 Evaluate 判 NO_CONFIRM，
+    /// 之后按「不确认、不回滚」升级（量程交给 R4/R3），避免把错误候选钉死。
+    void OnR2Committed(const Eigen::Matrix4d &map_T_base,
+                       const Eigen::Matrix4d &odom_T_base,
+                       uint64_t new_pose_version, double now)
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        good_map_T_base_ = map_T_base;
+        good_odom_T_base_ = odom_T_base;
+        good_t_ = now;
+        good_version_ = new_pose_version;
+        has_good_ = true;
+        reject_streak_ = 0;
+        accept_streak_ = 0;
+        fast_retry_count_ = 0;
+        last_rejected_ = false;
+        if (has_odom_)
+        {
+            ref_x_ = last_odom_x_;
+            ref_y_ = last_odom_y_;
+            ref_yaw_ = last_odom_yaw_;
+            has_ref_ = true;
+        }
+        travel_since_ref_ = 0.0;
+        // 确认窗从提交时刻起算：把 last_accept 的计时一并刷新，否则刚提交就可能
+        // 被「10 s 无接受」打回 LOST，确认窗形同虚设。
+        last_accept_t_ = now;
+        r2_confirming_ = true;
+        r2_confirm_deadline_ = now + cfg_.r2_confirm_s;
+        r2_confirm_failed_ = false;
+        r2_stage_ = "r2_confirm";
+        last_r2_reason_ = "committed";
+        EnterLocked(State::DEGRADED, "r2_commit", now);
+    }
+
+    /// @brief 确认窗内的主 ICP 结果：一次接受即确认
+    void OnR2ConfirmAttempt(bool accepted, double now)
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        (void)now;
+        if (!r2_confirming_)
+            return;
+        if (accepted)
+        {
+            r2_confirming_ = false;
+            r2_stage_ = "none";
+            last_r2_reason_ = "confirmed";
+        }
+    }
+
+    /// @brief 取走并清除「确认窗超时」标志（供节点打 RECOVERY_FAIL(NO_CONFIRM)）
+    bool TakeR2ConfirmFailed()
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        const bool f = r2_confirm_failed_;
+        r2_confirm_failed_ = false;
+        return f;
+    }
+
     /// @brief G2 void（无新扫描 / 源点云空）：不迁移状态，但算一次数据面心跳
     void OnVoid(double now)
     {
@@ -503,6 +675,15 @@ public:
         std::lock_guard<std::mutex> lk(mu_);
         if (!cfg_.enable || !armed_)
             return;
+        // R2 确认窗超时：候选没有被主 ICP 接受 → 打 RECOVERY_FAIL(NO_CONFIRM)，
+        // 不回滚候选位姿（回滚会让机器人带着错位继续跑），交给后续尝试/升级。
+        if (r2_confirming_ && now >= r2_confirm_deadline_)
+        {
+            r2_confirming_ = false;
+            r2_stage_ = "none";
+            r2_confirm_failed_ = true;
+            last_r2_reason_ = "no_confirm";
+        }
         if (state_ == State::DEGRADED)
         {
             if (now - last_accept_t_ >= cfg_.lost_no_accept_s)
@@ -572,6 +753,13 @@ public:
         s.recovering = cfg_.recovery_enable && armed_ && state_ != State::OK;
         s.r1_block_reason = last_r1_reason_;
 
+        s.r2_enabled = cfg_.recovery_enable && cfg_.r2_enable;
+        s.recovery_stage = r2_stage_;
+        s.r2_local_attempts = r2_local_attempts_;
+        s.r2_global_attempts = r2_global_attempts_;
+        s.r2_confirm_remaining_s = r2_confirming_ ? std::max(0.0, r2_confirm_deadline_ - now) : -1.0;
+        s.r2_block_reason = last_r2_reason_;
+
         s.map_T_base_x = last_map_x_;
         s.map_T_base_y = last_map_y_;
         s.map_T_base_yaw_deg = WrapDeg(last_map_yaw_ * 180.0 / kPi);
@@ -635,7 +823,8 @@ private:
             reject_streak_ = 0;
             fast_retry_count_ = 0;
             last_rejected_ = false;
-            r1_attempts_ = 0; // 新 episode 重新给 R1 预算
+            r1_attempts_ = 0; // 新 episode 重新给 R1/R2 预算
+            ResetR2Locked();
         }
     }
 
@@ -795,6 +984,28 @@ private:
     int r1_attempts_ = 0;
     double last_r1_t_ = -1e9;
     std::string last_r1_reason_ = "not_evaluated";
+
+    // R2：局部/全局预算、阶段与确认窗
+    int r2_local_attempts_ = 0;
+    int r2_global_attempts_ = 0;
+    double last_r2_t_ = -1e9;
+    std::string r2_stage_ = "none";
+    std::string last_r2_reason_ = "not_evaluated";
+    bool r2_confirming_ = false;
+    double r2_confirm_deadline_ = 0.0;
+    bool r2_confirm_failed_ = false;
+
+    void ResetR2Locked()
+    {
+        r2_local_attempts_ = 0;
+        r2_global_attempts_ = 0;
+        last_r2_t_ = -1e9;
+        r2_stage_ = "none";
+        last_r2_reason_ = "not_evaluated";
+        r2_confirming_ = false;
+        r2_confirm_deadline_ = 0.0;
+        r2_confirm_failed_ = false;
+    }
 
     // map 系输出（仅状态上报用，不参与判定）
     double last_map_x_ = 0.0;
