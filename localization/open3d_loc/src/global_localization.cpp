@@ -560,7 +560,7 @@ GloabalLocalization::GloabalLocalization() : Node("global_loc_node"),
                     "loc recovery %s: R1 %s (max_age=%.1fs net=%.2fm travel=%.2fm rot=%.1fdeg "
                     "attempts=%d interval=%.1fs still=%.2fm/s %.1fs %.2fm n>=%d)",
                     loc_recovery_enable_ ? "ENABLED" : "disabled (health only)",
-                    health_cfg.r1_enable ? "enabled" : "disabled",
+                    (loc_recovery_enable_ && health_cfg.r1_enable) ? "enabled" : "disabled",
                     health_cfg.r1_max_age_s, health_cfg.r1_max_odom_net_m,
                     health_cfg.r1_max_odom_travel_m, health_cfg.r1_max_rot_deg,
                     health_cfg.r1_max_attempts, health_cfg.r1_min_interval_s,
