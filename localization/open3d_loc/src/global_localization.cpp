@@ -11,6 +11,7 @@
 #include <geometry_msgs/msg/pose_with_covariance_stamped.hpp>
 #include <geometry_msgs/msg/pose_stamped.hpp>
 #include <std_msgs/msg/float32.hpp>
+#include <std_msgs/msg/float64_multi_array.hpp>
 #include <diagnostic_msgs/msg/diagnostic_array.hpp>
 #include <diagnostic_msgs/msg/diagnostic_status.hpp>
 #include <diagnostic_msgs/msg/key_value.hpp>
@@ -115,6 +116,21 @@ public:
 
     /// @brief 2 Hz 健康状态输出 + 迁移事件日志（仅 loc_health_enable=true 时创建）
     void PublishLocStatus();
+
+    /// @brief R1：静止窗内回 last_good 位姿（仅在定位线程调用）
+    void TryRecoveryR1(double now);
+
+    /// @brief 恢复提交契约（plan §5.7）：版本校验 -> 写 odom2map[两个] -> 版本+1
+    ///        -> 重设 KF -> 强制下一轮重裁子图 -> 健康侧登记
+    /// @return false = 版本已被别的写入者改变，本次放弃
+    bool CommitRecoveryPose(const Eigen::Matrix4d &map_T_odom_new,
+                            const Eigen::Matrix4d &odom_T_base,
+                            const std::string &reason,
+                            uint64_t expected_version, double now);
+
+    /// @brief 调试注错（仅 loc_debug_enable=true 时订阅）：向 odom2map 平移/偏航叠加偏移
+    ///        消息 = [dx, dy, dyaw_deg]；不动 pose_version（R1 版本校验才能通过）
+    void CallbackDebugCorruptPose(const std_msgs::msg::Float64MultiArray::SharedPtr msg);
 
     /// @brief 欧拉角转mat3x3（度；R = Rx(roll)*Ry(pitch)*Rz(yaw)）
     /// @param euler
@@ -241,6 +257,11 @@ private:
     /// @brief 定位健康监测（默认关闭；开启时不改变 ICP 与发布语义）
     loc_health::HealthMonitor health_;
     bool loc_health_enable_ = false;
+    /// @brief 恢复梯子 master（默认关闭；即使 loc_health_enable=true 也不恢复）
+    bool loc_recovery_enable_ = false;
+    /// @brief 调试注错（默认关闭；仅默认关闭语义下不建订阅）
+    bool loc_debug_enable_ = false;
+    rclcpp::Subscription<std_msgs::msg::Float64MultiArray>::SharedPtr sub_loc_debug_corrupt_;
     double loc_status_period_s_ = 0.5;
     rclcpp::Publisher<diagnostic_msgs::msg::DiagnosticArray>::SharedPtr pub_loc_status_;
     rclcpp::TimerBase::SharedPtr timer_loc_status_;
@@ -438,6 +459,22 @@ GloabalLocalization::GloabalLocalization() : Node("global_loc_node"),
     this->declare_parameter<double>("loc_ok_innovation_max_m", 0.0);
     this->declare_parameter<double>("loc_ok_innovation_max_deg", 0.0);
 
+    // ---- 恢复梯子 / R1（默认关闭；loc_recovery_enable 为 master）----
+    this->declare_parameter<bool>("loc_recovery_enable", false);
+    this->declare_parameter<bool>("loc_recovery_r1_enable", true);
+    this->declare_parameter<double>("loc_recovery_r1_max_age_s", 10.0);
+    this->declare_parameter<double>("loc_recovery_r1_max_odom_net_m", 0.10);
+    this->declare_parameter<double>("loc_recovery_r1_max_odom_travel_m", 0.20);
+    this->declare_parameter<double>("loc_recovery_r1_max_rot_deg", 5.0);
+    this->declare_parameter<int>("loc_recovery_r1_max_attempts", 2);
+    this->declare_parameter<double>("loc_recovery_r1_min_interval_s", 1.5);
+    this->declare_parameter<double>("loc_recovery_odom_fresh_s", 0.5);
+    this->declare_parameter<double>("loc_recovery_static_speed_mps", 0.05);
+    this->declare_parameter<double>("loc_recovery_static_hold_s", 1.0);
+    this->declare_parameter<double>("loc_recovery_static_path_m", 0.10);
+    this->declare_parameter<int>("loc_recovery_static_min_samples", 8);
+    this->declare_parameter<bool>("loc_debug_enable", false);
+
     this->get_parameter("loc_health_enable", health_cfg.enable);
     this->get_parameter("loc_status_period_s", loc_status_period_s_);
     this->get_parameter("loc_degraded_reject_streak", health_cfg.degraded_reject_streak);
@@ -457,6 +494,35 @@ GloabalLocalization::GloabalLocalization() : Node("global_loc_node"),
     this->get_parameter("loc_health_fast_retry_max", health_cfg.fast_retry_max);
     this->get_parameter("loc_ok_innovation_max_m", health_cfg.ok_innovation_max_m);
     this->get_parameter("loc_ok_innovation_max_deg", health_cfg.ok_innovation_max_deg);
+
+    this->get_parameter("loc_recovery_enable", loc_recovery_enable_);
+    this->get_parameter("loc_recovery_r1_enable", health_cfg.r1_enable);
+    this->get_parameter("loc_recovery_r1_max_age_s", health_cfg.r1_max_age_s);
+    this->get_parameter("loc_recovery_r1_max_odom_net_m", health_cfg.r1_max_odom_net_m);
+    this->get_parameter("loc_recovery_r1_max_odom_travel_m", health_cfg.r1_max_odom_travel_m);
+    this->get_parameter("loc_recovery_r1_max_rot_deg", health_cfg.r1_max_rot_deg);
+    this->get_parameter("loc_recovery_r1_max_attempts", health_cfg.r1_max_attempts);
+    this->get_parameter("loc_recovery_r1_min_interval_s", health_cfg.r1_min_interval_s);
+    this->get_parameter("loc_recovery_odom_fresh_s", health_cfg.r1_odom_fresh_s);
+    this->get_parameter("loc_recovery_static_speed_mps", health_cfg.static_speed_mps);
+    this->get_parameter("loc_recovery_static_hold_s", health_cfg.static_hold_s);
+    this->get_parameter("loc_recovery_static_path_m", health_cfg.static_path_m);
+    this->get_parameter("loc_recovery_static_min_samples", health_cfg.static_min_samples);
+    this->get_parameter("loc_debug_enable", loc_debug_enable_);
+    health_cfg.recovery_enable = loc_recovery_enable_;
+
+    // 恢复隐含要求健康状态机在跑：loc_recovery_enable=true 时即使
+    // loc_health_enable=false 也启用健康监测（否则 R1 没有准入信号）。
+    if (loc_recovery_enable_ && !health_cfg.enable)
+    {
+        RCLCPP_WARN(this->get_logger(),
+                    "loc_recovery_enable=true implies loc_health_enable=true (implicit)");
+        health_cfg.enable = true;
+    }
+    if (health_cfg.static_hold_s < 0.5)
+        health_cfg.static_hold_s = 0.5;
+    if (health_cfg.static_min_samples < 2)
+        health_cfg.static_min_samples = 2;
     health_cfg.fitness_threshold = threshold_fitness_;
 
     if (loc_status_period_s_ < 0.1)
@@ -467,6 +533,15 @@ GloabalLocalization::GloabalLocalization() : Node("global_loc_node"),
         health_cfg.ok_accept_streak = 1;
     health_.Configure(health_cfg);
     loc_health_enable_ = health_cfg.enable;
+
+    if (loc_debug_enable_)
+    {
+        sub_loc_debug_corrupt_ = this->create_subscription<std_msgs::msg::Float64MultiArray>(
+            "/loc/debug/corrupt_pose", 10,
+            std::bind(&GloabalLocalization::CallbackDebugCorruptPose, this, std::placeholders::_1));
+        RCLCPP_WARN(this->get_logger(),
+                    "loc debug ENABLED: /loc/debug/corrupt_pose (Float64MultiArray [dx,dy,dyaw_deg])");
+    }
 
     if (loc_health_enable_)
     {
@@ -481,6 +556,16 @@ GloabalLocalization::GloabalLocalization() : Node("global_loc_node"),
                     health_cfg.degraded_reject_streak, health_cfg.lost_reject_streak,
                     health_cfg.phys_window_s, health_cfg.phys_vmax_mps, health_cfg.phys_margin_m,
                     health_cfg.lost_hold_s, health_cfg.fast_retry_period_s, health_cfg.fast_retry_max);
+        RCLCPP_WARN(this->get_logger(),
+                    "loc recovery %s: R1 %s (max_age=%.1fs net=%.2fm travel=%.2fm rot=%.1fdeg "
+                    "attempts=%d interval=%.1fs still=%.2fm/s %.1fs %.2fm n>=%d)",
+                    loc_recovery_enable_ ? "ENABLED" : "disabled (health only)",
+                    health_cfg.r1_enable ? "enabled" : "disabled",
+                    health_cfg.r1_max_age_s, health_cfg.r1_max_odom_net_m,
+                    health_cfg.r1_max_odom_travel_m, health_cfg.r1_max_rot_deg,
+                    health_cfg.r1_max_attempts, health_cfg.r1_min_interval_s,
+                    health_cfg.static_speed_mps, health_cfg.static_hold_s,
+                    health_cfg.static_path_m, health_cfg.static_min_samples);
     }
     else
     {
@@ -1123,6 +1208,11 @@ void GloabalLocalization::Localization()
         }
         auto loc_s = std::chrono::high_resolution_clock::now(); /// 开始定位计时
 
+        /// 恢复梯子 R1：每拍 ICP 前尝试一次（准入全部在 health 内判定；
+        /// 只在定位线程执行提交，避免与 ICP/initialpose 的写序竞争）
+        if (loc_health_enable_ && loc_recovery_enable_)
+            TryRecoveryR1(this->now().seconds());
+
         lock_scan_.lock();
         if (pcd_scan_cur_->IsEmpty())
         {
@@ -1248,6 +1338,13 @@ void GloabalLocalization::Localization()
                 innov_m = innov.block<3, 1>(0, 3).norm();
                 innov_deg = std::fabs(std::atan2(innov(1, 0), innov(0, 0)) * 180.0 / PI);
                 health_.OnAttempt(loc_accepted, loc_fitness_, innov_m, innov_deg, this->now().seconds());
+                if (loc_accepted)
+                {
+                    /// last_good = 本拍接受后的 map 位姿（R1 唯一可信回退点）
+                    health_.OnAcceptedPose(reg_matrix * mat_baselink2odom_cur,
+                                           mat_baselink2odom_cur,
+                                           pose_version_.load(), this->now().seconds());
+                }
             }
 
             // save_path
@@ -1448,8 +1545,132 @@ void GloabalLocalization::PublishLocStatus()
     kv_d("map_T_base_y", s.map_T_base_y, 3);
     kv_d("map_T_base_yaw_deg", s.map_T_base_yaw_deg, 2);
 
+    /// 恢复梯子（R1）可观测字段：为什么没恢复 / 恢复了几次 / last_good 多旧
+    kv_i("recovery_enabled", s.recovery_enabled ? 1 : 0);
+    kv_i("r1_enabled", s.r1_enabled ? 1 : 0);
+    kv_i("recovering", s.recovering ? 1 : 0);
+    kv_i("r1_attempts", s.r1_attempts);
+    kv_i("last_good_valid", s.last_good_valid ? 1 : 0);
+    kv_d("last_good_age_s", s.last_good_age_s, 3);
+    kv_d("last_r1_age_s", s.last_r1_age_s, 3);
+    kv("r1_block_reason", s.r1_block_reason);
+
     arr.status.push_back(st);
     pub_loc_status_->publish(arr);
+}
+
+void GloabalLocalization::TryRecoveryR1(double now)
+{
+    /// 同一份 odom 快照既做准入判定又参与提交：避免两者之间 odom 变化，
+    /// 导致“按 A 判定、按 B 计算”的位姿不一致。odom 回调与定位线程对
+    /// mat_baselink2odom_ 的读写沿用现有模式（单写单读、8 字节对齐矩阵拷贝），
+    /// 这里不引入新的锁序。
+    const Eigen::Matrix4d odom_T_base = mat_baselink2odom_;
+    const uint64_t ver = pose_version_.load();
+
+    const loc_health::R1Decision d = health_.EvaluateR1(odom_T_base, ver, now);
+    if (!d.ok)
+        return;
+
+    if (!CommitRecoveryPose(d.map_T_odom, odom_T_base, "R1", ver, now))
+    {
+        /// 版本在判定与提交之间被其他写入者（ICP 接受 / initialpose）改掉，
+        /// 放弃本次提交；下一拍重新判定（通常是 version_changed）。
+        RCLCPP_WARN(this->get_logger(),
+                    "[loc_recovery] R1 commit skipped: pose_version changed (%llu -> %llu)",
+                    (unsigned long long)ver, (unsigned long long)pose_version_.load());
+    }
+}
+
+bool GloabalLocalization::CommitRecoveryPose(const Eigen::Matrix4d &map_T_odom_new,
+                                             const Eigen::Matrix4d &odom_T_base,
+                                             const std::string &reason,
+                                             uint64_t expected_version, double now)
+{
+    /// 提交契约（plan §5.7）：版本校验 -> 写两个 odom2map -> 派生 baselink2map
+    /// -> 版本 +1 -> KF 重锚 -> 强制下一拍重裁子图 -> 健康侧登记。
+    /// 全部在 lock_mat_odom2map_ 内完成，与 ICP 接受 / initialpose 互斥。
+    std::lock_guard<std::mutex> lk(lock_mat_odom2map_);
+    if (pose_version_.load() != expected_version)
+        return false;
+
+    const Eigen::Matrix4d map_T_base_new = map_T_odom_new * odom_T_base;
+    mat_odom2map_ = map_T_odom_new;
+    mat_odom2map_kalman_ = map_T_odom_new;
+    mat_baselink2map_ = map_T_base_new;
+    const uint64_t new_version = pose_version_.fetch_add(1) + 1;
+
+    /// KF 用新位姿重锚，否则过渡期会被旧锚点慢慢拉回旧位置
+    if (loc_initialized_)
+    {
+        if (kf_param_x_.size() >= 2 && kf_param_y_.size() >= 2 && kf_param_z_.size() >= 2)
+        {
+            kf_baselink_x_.KalmanFilterInit(kf_param_x_[0], kf_param_x_[1], map_T_base_new(0, 3), 1);
+            kf_baselink_y_.KalmanFilterInit(kf_param_y_[0], kf_param_y_[1], map_T_base_new(1, 3), 1);
+            kf_baselink_z_.KalmanFilterInit(kf_param_z_[0], kf_param_z_[1], map_T_base_new(2, 3), 1);
+        }
+        if (filter_odom2map_)
+        {
+            kalman_filter_odom2map_.KalmanFilterInit(
+                kalman_processVar2_, kalman_estimatedMeasVar2_, map_T_odom_new(2, 3), 1);
+        }
+    }
+
+    /// 哨兵：下一拍定位循环必定判定“需要重裁子图”，恢复立即生效而非等机器人走动
+    last_loc_ = Eigen::Vector3d(0, 0, -5000);
+
+    /// 健康侧登记：R1 计数、last_good 换成新位姿、清连续拒收与 odom 基准
+    health_.OnRecoveryCommitted(map_T_base_new, odom_T_base, new_version, now);
+
+    RCLCPP_WARN(this->get_logger(),
+                "[loc_recovery] %s commit: map_T_base=[%.3f %.3f %.3f yaw=%.1fdeg] "
+                "odom_T_base=[%.3f %.3f] pose_version %llu -> %llu",
+                reason.c_str(),
+                map_T_base_new(0, 3), map_T_base_new(1, 3), map_T_base_new(2, 3),
+                std::atan2(map_T_base_new(1, 0), map_T_base_new(0, 0)) * 180.0 / PI,
+                odom_T_base(0, 3), odom_T_base(1, 3),
+                (unsigned long long)expected_version, (unsigned long long)new_version);
+    return true;
+}
+
+void GloabalLocalization::CallbackDebugCorruptPose(const std_msgs::msg::Float64MultiArray::SharedPtr msg)
+{
+    if (!loc_debug_enable_)
+        return;
+    if (msg->data.size() < 3)
+    {
+        RCLCPP_WARN(this->get_logger(),
+                    "loc debug corrupt_pose expects [dx,dy,dyaw_deg], got %zu values",
+                    msg->data.size());
+        return;
+    }
+
+    /// map 侧刚性扰动：新 map_T_odom = Δ * 旧 map_T_odom。
+    /// 平移 (dx,dy) 直接叠加，dyaw 绕 map 原点旋转（小角度下等效原地偏转）。
+    const double dx = msg->data[0];
+    const double dy = msg->data[1];
+    const double dyaw_rad = msg->data[2] * PI / 180.0;
+
+    Eigen::Matrix4d delta = Eigen::Matrix4d::Identity();
+    delta.block<3, 3>(0, 0) = Eigen::AngleAxisd(dyaw_rad, Eigen::Vector3d::UnitZ()).toRotationMatrix();
+    delta(0, 3) = dx;
+    delta(1, 3) = dy;
+
+    std::lock_guard<std::mutex> lk(lock_mat_odom2map_);
+    mat_odom2map_ = delta * mat_odom2map_;
+    mat_odom2map_kalman_ = delta * mat_odom2map_kalman_;
+    mat_baselink2map_ = mat_odom2map_ * mat_baselink2odom_;
+
+    /// 故意不 bump pose_version_：模拟“未被察觉的错锁”。
+    /// R1 的版本校验要求 version == last_good_version，注错后仍相等才能进入恢复；
+    /// 若这里 +1，等于告诉恢复梯子“有人写了新位姿”，R1 会永远被 version_changed 挡住。
+    RCLCPP_WARN(this->get_logger(),
+                "[loc_debug] pose corrupted: dx=%.3f dy=%.3f dyaw=%.2fdeg "
+                "map_T_base=[%.3f %.3f yaw=%.1fdeg] (version unchanged=%llu)",
+                dx, dy, msg->data[2],
+                mat_baselink2map_(0, 3), mat_baselink2map_(1, 3),
+                std::atan2(mat_baselink2map_(1, 0), mat_baselink2map_(0, 0)) * 180.0 / PI,
+                (unsigned long long)pose_version_.load());
 }
 
 double GloabalLocalization::ComputeMotionDis(const Eigen::Vector3d &a, const Eigen::Vector3d &b)

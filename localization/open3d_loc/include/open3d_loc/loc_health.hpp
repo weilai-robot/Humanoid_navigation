@@ -20,6 +20,8 @@
 #include <algorithm>
 #include <utility>
 
+#include <Eigen/Dense>
+
 namespace loc_health
 {
 
@@ -98,6 +100,24 @@ struct Config
     // v4.1：LOST/DEGRADED 回 OK 的附加 innovation 条件；0 = 关闭（待 Δ2 标定）
     double ok_innovation_max_m = 0.0;
     double ok_innovation_max_deg = 0.0;
+
+    // ---- 恢复梯子（默认关闭；master 开关 recovery_enable）----
+    // R1：静止窗内回上一条可信位姿（last_good），只覆盖静止小漂移/map 侧污染
+    bool recovery_enable = false;
+    bool r1_enable = true;
+    double r1_max_age_s = 10.0;        // last_good 距现在最大年龄
+    double r1_max_odom_net_m = 0.10;   // 相对 last_good 的 odom 净位移上限
+    double r1_max_odom_travel_m = 0.20;// 相对 last_good 的 odom 路程上限
+    double r1_max_rot_deg = 5.0;       // 相对 last_good 的 odom 转角上限
+    int r1_max_attempts = 2;           // 每个 episode 的 R1 提交次数上限
+    double r1_min_interval_s = 1.5;    // 两次 R1 提交最小间隔
+    double r1_odom_fresh_s = 0.5;      // odom 数据新鲜度（静止判据依赖它）
+
+    // 静止窗（R1 准入；速度取 1.0 s 窗，路程/样本数取 static_hold_s 窗）
+    double static_speed_mps = 0.05;
+    double static_hold_s = 1.0;
+    double static_path_m = 0.10;
+    int static_min_samples = 8;
 };
 
 struct Snapshot
@@ -137,6 +157,16 @@ struct Snapshot
     uint64_t pose_version = 0;
     int window_samples = 0;
 
+    // 恢复梯子（R1）
+    bool recovery_enabled = false;
+    bool r1_enabled = false;
+    bool last_good_valid = false;
+    double last_good_age_s = -1.0;
+    int r1_attempts = 0;
+    double last_r1_age_s = -1.0;
+    bool recovering = false;
+    std::string r1_block_reason = "not_evaluated";
+
     double map_T_base_x = 0.0;
     double map_T_base_y = 0.0;
     double map_T_base_yaw_deg = 0.0;
@@ -148,6 +178,14 @@ struct Transition
     State to;
     std::string reason;
     double t;
+};
+
+/// @brief R1 判决：ok=false 时 reason 说明拒绝原因（供 /loc_status 与单测）
+struct R1Decision
+{
+    bool ok = false;
+    std::string reason = "not_evaluated";
+    Eigen::Matrix4d map_T_odom = Eigen::Matrix4d::Identity();
 };
 
 class HealthMonitor
@@ -175,6 +213,10 @@ public:
         fast_retry_count_ = 0;
         last_rejected_ = false;
         still_ = false;
+        has_good_ = false;
+        r1_attempts_ = 0;
+        last_r1_t_ = -1e9;
+        last_r1_reason_ = "not_evaluated";
         samples_.clear();
         odom_hist_.clear();
         jump_hist_.clear();
@@ -198,6 +240,12 @@ public:
         accept_streak_ = 0;
         fast_retry_count_ = 0;
         last_rejected_ = false;
+        // last_good 属于旧位姿链：操作员给出的新位姿是权威值，必须作废，
+        // 否则 R1 会把这个新位姿"恢复"回人工重定位之前的位置。
+        has_good_ = false;
+        r1_attempts_ = 0;
+        last_r1_t_ = -1e9;
+        last_r1_reason_ = "not_evaluated";
         has_ref_ = false; // 下一次 odom 重设 travel 基准
         samples_.clear();
     }
@@ -258,9 +306,9 @@ public:
 
         // 静止窗（用于状态输出；恢复梯子后续步骤再消费）
         const double v = OdomSpeedLocked(now);
-        still_ = (v >= 0.0 && v <= 0.05 &&
-                  WindowPathLocked(now, 1.0) <= 0.10 &&
-                  CountSamplesLocked(now, 1.0) >= 8);
+        still_ = (v >= 0.0 && v <= cfg_.static_speed_mps &&
+                  WindowPathLocked(now, cfg_.static_hold_s) <= cfg_.static_path_m &&
+                  CountSamplesLocked(now, cfg_.static_hold_s) >= cfg_.static_min_samples);
 
         if (state_ == State::OK && phys_net > PhysThresholdLocked())
             EnterLocked(State::DEGRADED, "odom_phys", now);
@@ -327,6 +375,115 @@ public:
         {
             EnterLocked(State::OK, "recovered", now);
         }
+    }
+
+    /// @brief ICP 接受时登记 last_good 快照（R1 唯一可信回退点）
+    /// @param map_T_base 本拍接受后的 map 位姿（reg_matrix * odom_T_base_cur）
+    /// @param odom_T_base 同一拍的 odom 位姿（用于 R1 反解 map_T_odom）
+    void OnAcceptedPose(const Eigen::Matrix4d &map_T_base,
+                        const Eigen::Matrix4d &odom_T_base,
+                        uint64_t pose_version, double now)
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (!cfg_.enable || !armed_)
+            return;
+        good_map_T_base_ = map_T_base;
+        good_odom_T_base_ = odom_T_base;
+        good_t_ = now;
+        good_version_ = pose_version;
+        has_good_ = true;
+    }
+
+    /// @brief R1 判决（不改定位状态；只记录最近一次判决原因供 /loc_status）
+    ///
+    /// 只有同时满足以下条件才 ok：
+    ///   - 状态为 DEGRADED/LOST，且恢复梯子 + R1 开启
+    ///   - last_good 存在、年龄 ≤ r1_max_age_s
+    ///   - odom 新鲜且静止（still_，由 1.0 s 窗速度/路程/样本数判）
+    ///   - 相对 last_good 的 odom 净位移/路程/转角未超限（真实移动交给 R2）
+    ///   - pose_version 仍等于 last_good 版本（期间没有别的位姿写入）
+    ///   - 本 episode 的 R1 次数与最小间隔满足
+    R1Decision EvaluateR1(const Eigen::Matrix4d &cur_odom_T_base,
+                          uint64_t pose_version, double now)
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        R1Decision d;
+        auto deny = [&](const char *r)
+        {
+            d.reason = r;
+            last_r1_reason_ = r;
+            return d;
+        };
+
+        if (!cfg_.enable)
+            return deny("disabled");
+        if (!armed_)
+            return deny("unarmed");
+        if (state_ == State::OK)
+            return deny("state_ok");
+        if (!cfg_.recovery_enable)
+            return deny("recovery_disabled");
+        if (!cfg_.r1_enable)
+            return deny("r1_disabled");
+        if (!has_good_)
+            return deny("no_last_good");
+        if (!has_odom_ || now - last_odom_t_ > cfg_.r1_odom_fresh_s)
+            return deny("odom_stale");
+        if (!still_)
+            return deny("not_still");
+        if (now - good_t_ > cfg_.r1_max_age_s)
+            return deny("last_good_stale");
+        if (pose_version != good_version_)
+            return deny("version_changed");
+        if (r1_attempts_ >= cfg_.r1_max_attempts)
+            return deny("attempts_exhausted");
+        if (r1_attempts_ > 0 && now - last_r1_t_ < cfg_.r1_min_interval_s)
+            return deny("interval");
+
+        const double net = std::hypot(cur_odom_T_base(0, 3) - good_odom_T_base_(0, 3),
+                                      cur_odom_T_base(1, 3) - good_odom_T_base_(1, 3));
+        if (net > cfg_.r1_max_odom_net_m)
+            return deny("odom_net");
+        if (travel_since_ref_ > cfg_.r1_max_odom_travel_m)
+            return deny("odom_travel");
+        const double good_yaw = std::atan2(good_odom_T_base_(1, 0), good_odom_T_base_(0, 0));
+        const double cur_yaw = std::atan2(cur_odom_T_base(1, 0), cur_odom_T_base(0, 0));
+        const double rot_deg = std::fabs(WrapDeg((cur_yaw - good_yaw) * 180.0 / kPi));
+        if (rot_deg > cfg_.r1_max_rot_deg)
+            return deny("odom_rot");
+
+        d.ok = true;
+        d.reason = "ok";
+        last_r1_reason_ = "ok";
+        d.map_T_odom = good_map_T_base_ * cur_odom_T_base.inverse();
+        return d;
+    }
+
+    /// @brief R1 提交成功后的登记：attempt+1、刷新 last_good、清连续拒收与 odom 基准
+    void OnRecoveryCommitted(const Eigen::Matrix4d &map_T_base,
+                             const Eigen::Matrix4d &odom_T_base,
+                             uint64_t new_pose_version, double now)
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        ++r1_attempts_;
+        last_r1_t_ = now;
+        good_map_T_base_ = map_T_base;
+        good_odom_T_base_ = odom_T_base;
+        good_t_ = now;
+        good_version_ = new_pose_version;
+        has_good_ = true;
+        reject_streak_ = 0;
+        accept_streak_ = 0;
+        fast_retry_count_ = 0;
+        last_rejected_ = false;
+        if (has_odom_)
+        {
+            ref_x_ = last_odom_x_;
+            ref_y_ = last_odom_y_;
+            ref_yaw_ = last_odom_yaw_;
+            has_ref_ = true;
+        }
+        travel_since_ref_ = 0.0;
     }
 
     /// @brief G2 void（无新扫描 / 源点云空）：不迁移状态，但算一次数据面心跳
@@ -406,6 +563,15 @@ public:
         s.data_ok = armed_ ? (now - last_data_t_ <= cfg_.data_timeout_s) : false;
         s.pose_version = pose_version;
 
+        s.recovery_enabled = cfg_.recovery_enable;
+        s.r1_enabled = cfg_.recovery_enable && cfg_.r1_enable;
+        s.last_good_valid = has_good_;
+        s.last_good_age_s = has_good_ ? (now - good_t_) : -1.0;
+        s.r1_attempts = r1_attempts_;
+        s.last_r1_age_s = (r1_attempts_ > 0) ? (now - last_r1_t_) : -1.0;
+        s.recovering = cfg_.recovery_enable && armed_ && state_ != State::OK;
+        s.r1_block_reason = last_r1_reason_;
+
         s.map_T_base_x = last_map_x_;
         s.map_T_base_y = last_map_y_;
         s.map_T_base_yaw_deg = WrapDeg(last_map_yaw_ * 180.0 / kPi);
@@ -469,6 +635,7 @@ private:
             reject_streak_ = 0;
             fast_retry_count_ = 0;
             last_rejected_ = false;
+            r1_attempts_ = 0; // 新 episode 重新给 R1 预算
         }
     }
 
@@ -618,6 +785,16 @@ private:
     double ref_y_ = 0.0;
     double ref_yaw_ = 0.0;
     double travel_since_ref_ = 0.0;
+
+    // R1：last_good 快照与预算
+    bool has_good_ = false;
+    Eigen::Matrix4d good_map_T_base_ = Eigen::Matrix4d::Identity();
+    Eigen::Matrix4d good_odom_T_base_ = Eigen::Matrix4d::Identity();
+    double good_t_ = 0.0;
+    uint64_t good_version_ = 0;
+    int r1_attempts_ = 0;
+    double last_r1_t_ = -1e9;
+    std::string last_r1_reason_ = "not_evaluated";
 
     // map 系输出（仅状态上报用，不参与判定）
     double last_map_x_ = 0.0;

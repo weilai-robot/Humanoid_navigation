@@ -37,6 +37,7 @@ pkg_check_modules(YAMLCPP REQUIRED yaml-cpp)
 
 find_package(PCL REQUIRED)
 find_package(OpenCV REQUIRED)
+find_package(Eigen3 REQUIRED)
 find_package(Boost REQUIRED COMPONENTS filesystem system)
 
 # ===========================================================================
@@ -281,6 +282,7 @@ if(BUILD_TESTING)
         # 定位健康状态机单测：纯 C++ 头文件，不依赖 ROS/ICP/Open3D
         find_package(ament_cmake_gtest REQUIRED)
         ament_add_gtest(test_loc_health test/test_loc_health.cpp)
+        target_link_libraries(test_loc_health Eigen3::Eigen)
 endif()
 
 ament_package()
