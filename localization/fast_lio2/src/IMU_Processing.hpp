@@ -37,6 +37,9 @@ class ImuProcess
   ~ImuProcess();
   
   void Reset();
+  // 复位并强制下一帧走 IMU_init 的「首帧」分支（重估均值/协方差起点）。
+  // 供 /fastlio/reset_pose 使用：Reset() 本身不清 b_first_frame_。
+  void RestartInitialization() { Reset(); b_first_frame_ = true; }
   // void Reset(double start_timestamp, const sensor_msgs::ImuConstPtr &lastimu);
   void Reset(double start_timestamp, const sensor_msgs::msg::Imu::ConstSharedPtr &lastimu);
   void set_extrinsic(const V3D &transl, const M3D &rot);

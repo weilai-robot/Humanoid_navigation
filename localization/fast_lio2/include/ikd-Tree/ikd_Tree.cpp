@@ -27,6 +27,42 @@ KD_TREE<PointType>::~KD_TREE()
     Rebuild_Logger.clear();
 }
 
+template <typename PointType>
+void KD_TREE<PointType>::Reset()
+{
+    stop_thread(); // termination_flag=true、join 重建线程、销毁 6 把重建锁
+
+    // 释放树：Build() 的约定是 Root_Node = STATIC_ROOT_NODE->left_son_ptr，
+    // delete_tree_nodes 会把 Root_Node 置空。
+    if (Root_Node != nullptr)
+    {
+        delete_tree_nodes(&Root_Node);
+    }
+    // 释放 Build() 留下的哨兵（既有实现从不释放它：正常析构也会泄漏）。
+    // 不能假定 Root_Node 与哨兵的父子关系，按「先删树、再删哨兵」保守处理。
+    if (STATIC_ROOT_NODE != nullptr)
+    {
+        pthread_mutex_destroy(&STATIC_ROOT_NODE->push_down_mutex_lock);
+        delete STATIC_ROOT_NODE;
+        STATIC_ROOT_NODE = nullptr;
+    }
+
+    PointVector().swap(PCL_Storage);
+    PointVector().swap(Rebuild_PCL_Storage);
+    Rebuild_Logger.clear();
+    PointVector().swap(Points_deleted);
+    PointVector().swap(Downsample_Storage);
+    PointVector().swap(Multithread_Points_deleted);
+    Rebuild_Ptr = nullptr;
+    rebuild_flag = false;
+    search_mutex_counter = 0;
+
+    // start_thread() 内部重建锁与 pthread，但不重置 termination_flag
+    termination_flag = false;
+    start_thread();
+    Delete_Storage_Disabled = false;
+}
+
 
 
 template <typename PointType>

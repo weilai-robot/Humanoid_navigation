@@ -15,6 +15,7 @@
 #include <diagnostic_msgs/msg/diagnostic_array.hpp>
 #include <diagnostic_msgs/msg/diagnostic_status.hpp>
 #include <diagnostic_msgs/msg/key_value.hpp>
+#include <fast_lio/srv/reset_pose.hpp>
 
 #include <tf2_eigen/tf2_eigen.hpp>
 #include <queue>
@@ -117,12 +118,19 @@ public:
     /// @brief 2 Hz 健康状态输出 + 迁移事件日志（仅 loc_health_enable=true 时创建）
     void PublishLocStatus();
 
-    /// @brief 恢复梯子调度（plan 附录 B.2）：DEGRADED 先 R1，LOST 才 R2
-    ///        （仅在定位线程调用；两级都自带准入，调度本身不阻塞）
+    /// @brief 恢复梯子调度（plan 附录 B.2）：R1 → R3 → R2（各级自带准入）
+    ///        （仅在定位线程调用；R2 会阻塞数秒，R3 最多等一个服务超时）
     void MaybeRunRecovery(double now);
 
     /// @brief R1：静止窗内回 last_good 位姿（仅在定位线程调用）
-    void TryRecoveryR1(double now);
+    /// @return true = 已提交（本拍不再评估后续梯级）
+    bool TryRecoveryR1(double now);
+
+    /// @brief R3：经 /fastlio/reset_pose 清 FAST-LIO 局部图 + IMU 重初始化
+    ///        （LIO 自身发散时改位姿无意义；复位后 suppress 窗内不迁移，
+    ///        窗过后由 R2 local ×1 用清图后的新扫描在精图上重新确认）
+    /// @return true = 已发起一次 R3（成功或失败，本拍不再评估 R2）
+    bool TryRecoveryR3(double now);
 
     /// @brief R2：有界重定位（粗 FPFH -> 粗 ICP 复核 -> 精 ICP 确认）
     ///        仅在 LOST + 静止窗启动；局部裁图过小时自动降级为整张粗图
@@ -298,6 +306,10 @@ private:
     double loc_recovery_r2_timeout_s_ = 30.0;
     /// @brief R2 提交后确认窗（等一次主 ICP 接受；仅用于日志）
     double loc_recovery_r2_confirm_s_ = 6.0;
+    /// @brief R3：FAST-LIO 清图复位服务客户端（恢复开启且 R3 开启时创建）
+    rclcpp::Client<fast_lio::srv::ResetPose>::SharedPtr cli_fastlio_reset_pose_;
+    /// @brief R3 单次服务等待上限（ICP 各段不抢占；只等这一个异步 future）
+    double loc_recovery_r3_timeout_s_ = 5.0;
     /// @brief 调试注错（默认关闭；仅默认关闭语义下不建订阅）
     bool loc_debug_enable_ = false;
     rclcpp::Subscription<std_msgs::msg::Float64MultiArray>::SharedPtr sub_loc_debug_corrupt_;
@@ -523,6 +535,13 @@ GloabalLocalization::GloabalLocalization() : Node("global_loc_node"),
     this->declare_parameter<int>("loc_recovery_r2_global_attempts", 1);
     this->declare_parameter<double>("loc_recovery_r2_timeout_s", 30.0);
     this->declare_parameter<double>("loc_recovery_r2_map_margin_m", 1.0);
+    // ---- R3：FAST-LIO 清图复位（仅 LOST、局部预算用尽、last_good 够新且静止）----
+    this->declare_parameter<bool>("loc_recovery_enable_r3", true);
+    this->declare_parameter<double>("loc_recovery_r3_max_age_s", 10.0);
+    this->declare_parameter<int>("loc_recovery_r3_max_attempts", 1);
+    this->declare_parameter<double>("loc_recovery_r3_min_interval_s", 5.0);
+    this->declare_parameter<double>("loc_recovery_r3_timeout_s", 5.0);
+    this->declare_parameter<double>("loc_health_suppress_after_reset_s", 2.0);
     this->declare_parameter<bool>("loc_debug_enable", false);
 
     this->get_parameter("loc_health_enable", health_cfg.enable);
@@ -568,6 +587,12 @@ GloabalLocalization::GloabalLocalization() : Node("global_loc_node"),
     this->get_parameter("loc_recovery_r2_global_attempts", health_cfg.r2_global_attempts);
     this->get_parameter("loc_recovery_r2_timeout_s", health_cfg.r2_timeout_s);
     this->get_parameter("loc_recovery_r2_map_margin_m", loc_recovery_r2_map_margin_m_);
+    this->get_parameter("loc_recovery_enable_r3", health_cfg.r3_enable);
+    this->get_parameter("loc_recovery_r3_max_age_s", health_cfg.r3_max_age_s);
+    this->get_parameter("loc_recovery_r3_max_attempts", health_cfg.r3_max_attempts);
+    this->get_parameter("loc_recovery_r3_min_interval_s", health_cfg.r3_min_interval_s);
+    this->get_parameter("loc_recovery_r3_timeout_s", loc_recovery_r3_timeout_s_);
+    this->get_parameter("loc_health_suppress_after_reset_s", health_cfg.suppress_after_reset_s);
     this->get_parameter("loc_debug_enable", loc_debug_enable_);
     health_cfg.recovery_enable = loc_recovery_enable_;
 
@@ -593,6 +618,19 @@ GloabalLocalization::GloabalLocalization() : Node("global_loc_node"),
     loc_recovery_r2_timeout_s_ = health_cfg.r2_timeout_s;
     loc_recovery_r2_confirm_s_ = health_cfg.r2_confirm_s;
 
+    // R3 参数兜底：龄期/超时必须为正（否则 R3 永远不可达或立即判超时）；
+    // 次数/间隔给下限；suppress 窗覆盖 FAST-LIO 复位后约 2 帧无扫描（0.2–0.4 s）。
+    if (health_cfg.r3_max_age_s <= 0.0)
+        health_cfg.r3_max_age_s = 10.0;
+    if (health_cfg.r3_max_attempts < 0)
+        health_cfg.r3_max_attempts = 0;
+    if (health_cfg.r3_min_interval_s < 0.0)
+        health_cfg.r3_min_interval_s = 0.0;
+    if (loc_recovery_r3_timeout_s_ < 0.5)
+        loc_recovery_r3_timeout_s_ = 5.0;
+    if (health_cfg.suppress_after_reset_s < 0.0)
+        health_cfg.suppress_after_reset_s = 0.0;
+
     // 恢复隐含要求健康状态机在跑：loc_recovery_enable=true 时即使
     // loc_health_enable=false 也启用健康监测（否则 R1 没有准入信号）。
     if (loc_recovery_enable_ && !health_cfg.enable)
@@ -615,6 +653,17 @@ GloabalLocalization::GloabalLocalization() : Node("global_loc_node"),
         health_cfg.ok_accept_streak = 1;
     health_.Configure(health_cfg);
     loc_health_enable_ = health_cfg.enable;
+
+    /// R3 客户端：恢复与 R3 都开启时创建。服务不在（FAST-LIO 未起 / 未装新包）时
+    /// TryRecoveryR3 按「服务未就绪」跳过且不扣预算，R2 全局仍可用。
+    if (loc_recovery_enable_ && health_cfg.r3_enable)
+    {
+        cli_fastlio_reset_pose_ = this->create_client<fast_lio::srv::ResetPose>("fastlio/reset_pose");
+        RCLCPP_WARN(this->get_logger(),
+                    "loc recovery R3 ENABLED: service %s timeout=%.1fs suppress_after_reset=%.1fs",
+                    cli_fastlio_reset_pose_->get_service_name(), loc_recovery_r3_timeout_s_,
+                    health_cfg.suppress_after_reset_s);
+    }
 
     if (loc_debug_enable_)
     {
@@ -657,6 +706,12 @@ GloabalLocalization::GloabalLocalization() : Node("global_loc_node"),
                     loc_recovery_r2_fpfh_fitness_, loc_recovery_r2_icp_fitness_,
                     loc_recovery_r2_target_radius_m_, loc_recovery_r2_fine_radius_m_,
                     loc_recovery_r2_map_margin_m_);
+        if (loc_recovery_enable_ && health_cfg.r3_enable)
+            RCLCPP_WARN(this->get_logger(),
+                        "loc recovery R3 enabled: ladder R1 -> R2_local x%d -> R3 -> R2_local +1 "
+                        "-> R2_global x%d; max_age=%.1fs interval=%.1fs",
+                        health_cfg.r2_local_attempts, health_cfg.r2_global_attempts,
+                        health_cfg.r3_max_age_s, health_cfg.r3_min_interval_s);
     }
     else
     {
@@ -1665,11 +1720,19 @@ void GloabalLocalization::PublishLocStatus()
     kv_d("r2_confirm_remaining_s", s.r2_confirm_remaining_s, 2);
     kv("r2_block_reason", s.r2_block_reason);
 
+    /// 恢复梯子（R3）可观测字段：FAST-LIO 清图复位的次数/阻塞原因/复位后抑制窗
+    kv_i("r3_enabled", s.r3_enabled ? 1 : 0);
+    kv_i("r3_attempts", s.r3_attempts);
+    kv_d("last_r3_age_s", s.last_r3_age_s, 2);
+    kv("r3_block_reason", s.r3_block_reason);
+    kv_i("reset_suppressed", s.reset_suppressed ? 1 : 0);
+    kv_d("reset_suppress_remaining_s", s.reset_suppress_remaining_s, 2);
+
     arr.status.push_back(st);
     pub_loc_status_->publish(arr);
 }
 
-void GloabalLocalization::TryRecoveryR1(double now)
+bool GloabalLocalization::TryRecoveryR1(double now)
 {
     /// 同一份 odom 快照既做准入判定又参与提交：避免两者之间 odom 变化，
     /// 导致“按 A 判定、按 B 计算”的位姿不一致。odom 回调与定位线程对
@@ -1680,7 +1743,7 @@ void GloabalLocalization::TryRecoveryR1(double now)
 
     const loc_health::R1Decision d = health_.EvaluateR1(odom_T_base, ver, now);
     if (!d.ok)
-        return;
+        return false;
 
     if (!CommitRecoveryPose(d.map_T_odom, odom_T_base, "R1", ver, now))
     {
@@ -1689,7 +1752,9 @@ void GloabalLocalization::TryRecoveryR1(double now)
         RCLCPP_WARN(this->get_logger(),
                     "[loc_recovery] R1 commit skipped: pose_version changed (%llu -> %llu)",
                     (unsigned long long)ver, (unsigned long long)pose_version_.load());
+        return false;
     }
+    return true;
 }
 
 bool GloabalLocalization::CommitRecoveryPose(const Eigen::Matrix4d &map_T_odom_new,
@@ -1751,9 +1816,16 @@ bool GloabalLocalization::CommitRecoveryPose(const Eigen::Matrix4d &map_T_odom_n
 
 void GloabalLocalization::MaybeRunRecovery(double now)
 {
-    /// 顺序：先 R1（便宜、幂等），R1 没提交再评估 R2。
-    /// R1 提交后状态保持 DEGRADED，R2 的「只在 LOST」准入自然挡住同拍重复恢复。
-    TryRecoveryR1(now);
+    /// 阶梯（plan V2-19）：R1（若可用）→ R2_local×2 → R3（若可用）→ R2_local×1
+    /// → R2_global×1 → R4。各级准入在 health 内判定：
+    /// - R1 只在最后好位姿仍可信时成立；
+    /// - R3 只在 LOST + 局部预算用尽 + last_good 够新 + 静止时成立（服务不可用则跳过）；
+    /// - R2 自带局部/全局预算，R3 成功后由 health 额外授予 1 次局部尝试。
+    /// 本拍一旦 R1 提交或 R3 已发起，就不再评估后续梯级（R2 会阻塞数秒）。
+    if (TryRecoveryR1(now))
+        return;
+    if (TryRecoveryR3(now))
+        return;
     TryRecoveryR2(now);
 }
 
@@ -2094,6 +2166,103 @@ void GloabalLocalization::TryRecoveryR2(double now)
                 map_T_base_final(0, 3), map_T_base_final(1, 3),
                 std::atan2(map_T_base_final(1, 0), map_T_base_final(0, 0)) * 180.0 / PI,
                 fit_a, fit_b, fit_c, loc_recovery_r2_confirm_s_);
+}
+
+bool GloabalLocalization::TryRecoveryR3(double now)
+{
+    /// 准入（plan §5.6）：LOST + 静止 + odom 新鲜 + R1 已试过 + R2_local 预算用尽 +
+    /// last_good 龄期 ≤ loc_recovery_r3_max_age_s。全部在 health 内判定。
+    const loc_health::R3Decision d = health_.EvaluateR3(now);
+    if (!d.ok)
+        return false;
+    if (!cli_fastlio_reset_pose_)
+        return false;
+
+    if (!cli_fastlio_reset_pose_->service_is_ready())
+    {
+        /// 服务不在不扣预算：这不是「复位试过一次」，只是本轮暂时做不了。
+        /// 返回 false 让 R2 全局梯级照常评估；下一拍仍会先判 R3。
+        RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 5000,
+                             "[loc_recovery] R3 skipped: %s not ready "
+                             "(FAST-LIO down or reset service missing)",
+                             cli_fastlio_reset_pose_->get_service_name());
+        return false;
+    }
+
+    if (!health_.BeginR3Attempt(now))
+        return false;
+
+    auto req = std::make_shared<fast_lio::srv::ResetPose::Request>();
+    req->set_pose = false; /// 不前推、不回退：只在当前 LIO 位姿上清图 + IMU 重初始化
+    req->x = req->y = req->z = 0.0;
+    req->roll = req->pitch = req->yaw = 0.0;
+    req->clear_map = true;
+    /// 运动保护交给本侧静止窗（still_：odom 速度 ≤0.05 m/s + 1 s 路程 ≤0.10 m + ≥8 样本），
+    /// FAST-LIO 内部速度门限必须关掉（0 = 不检查）：
+    ///  - 服务里的速度是 EKF 状态量；reset+clear 后局部图重建期间无观测更新，
+    ///    纯 IMU 传播会让它短暂漂到 0.05–0.10 m/s（D3 实测，机器人物理静止、位置仅 cm 级变化）；
+    ///  - R3 只在 LOST 时使用，LOST 时这个状态量正是发散估计器的输出，不能当运动证据；
+    ///  - r3_max_attempts 默认 1，一次假 "moving" 拒绝就会把 R3 预算耗光。
+    /// 手动调用服务时仍可自行传 max_speed_mps 启用该保护。
+    req->max_speed_mps = 0.0;
+
+    RCLCPP_WARN(this->get_logger(),
+                "[loc_recovery] R3 start: FAST-LIO reset+clear (set_pose=false, "
+                "fastlio speed gate off; nav still window is the motion gate)");
+
+    /// 服务本身 <10 ms：只等这一个 future，不 spin（本节点是 MTE + 独立定位线程，
+    /// 绝不能再起执行器）。超时只表示服务没回，不据此做状态迁移（plan §6.5）。
+    const double t_start = this->now().seconds();
+    auto future = cli_fastlio_reset_pose_->async_send_request(req);
+    const auto status = future.wait_for(std::chrono::duration<double>(loc_recovery_r3_timeout_s_));
+    if (status != std::future_status::ready)
+    {
+        cli_fastlio_reset_pose_->remove_pending_request(future.request_id);
+        health_.OnR3AttemptFailed("timeout");
+        RCLCPP_ERROR(this->get_logger(),
+                     "[loc_recovery] R3 timeout after %.1fs (%s); ladder continues "
+                     "(no retry until still + cooldown)",
+                     loc_recovery_r3_timeout_s_,
+                     cli_fastlio_reset_pose_->get_service_name());
+        return true;
+    }
+
+    std::shared_ptr<fast_lio::srv::ResetPose::Response> resp;
+    try
+    {
+        resp = future.get();
+    }
+    catch (const std::exception &e)
+    {
+        health_.OnR3AttemptFailed("service_exception");
+        RCLCPP_ERROR(this->get_logger(), "[loc_recovery] R3 service exception: %s", e.what());
+        return true;
+    }
+
+    if (!resp || !resp->success)
+    {
+        /// FAST-LIO 返回 moving（机器人实际在动）或其它拒绝原因：R3 记失败，回阶梯下一步。
+        const std::string why = resp ? resp->message : std::string("null_response");
+        health_.OnR3AttemptFailed(why);
+        RCLCPP_WARN(this->get_logger(),
+                    "[loc_recovery] R3 refused: %s (elapsed %.0f ms) — ladder continues",
+                    why.c_str(), (this->now().seconds() - t_start) * 1000.0);
+        return true;
+    }
+
+    /// 复位只清 LIO 内部状态 + 局部图，不动 map_T_odom（set_pose=false，LIO 世界系不变）。
+    /// 复位后约 2 帧（10 Hz 下 0.2 s，包络 0.2–0.4 s）无 /Odometry 与 /cloud_registered：
+    /// 这段时间 suppress 窗挡住健康迁移；窗过后紧跟一次 R2 local（health 已授予额外 1 次），
+    /// 用清图后的新扫描在精图上确认。
+    const double t_committed = this->now().seconds();
+    health_.OnR3Committed(t_committed);
+    const loc_health::Snapshot s = health_.Get(t_committed, loc_initialized_, pose_version_.load());
+    RCLCPP_WARN(this->get_logger(),
+                "[loc_recovery] R3 committed: %s in %.0f ms; expect 0.2-0.4 s without "
+                "/Odometry|/cloud_registered; health suppressed %.1fs; then R2 local x1 on fresh scan",
+                resp->message.c_str(), (t_committed - t_start) * 1000.0,
+                s.reset_suppress_remaining_s);
+    return true;
 }
 
 void GloabalLocalization::CallbackDebugCorruptPose(const std_msgs::msg::Float64MultiArray::SharedPtr msg)

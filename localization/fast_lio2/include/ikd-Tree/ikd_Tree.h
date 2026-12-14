@@ -325,6 +325,9 @@ public:
     int validnum();
     void root_alpha(float &alpha_bal, float &alpha_del);
     void Build(PointVector point_cloud);
+    // 清空树与全部缓存并重启重建线程（服务 /fastlio/reset_pose 用）。
+    // 调用者必须保证此时没有搜索/增删操作并发（本仓为单线程 spin）。
+    void Reset();
     void Nearest_Search(PointType point, int k_nearest, PointVector &Nearest_Points, vector<float> &Point_Distance, float max_dist = INFINITY);
     void Box_Search(const BoxPointType &Box_of_Point, PointVector &Storage);
     void Radius_Search(PointType point, const float radius, PointVector &Storage);

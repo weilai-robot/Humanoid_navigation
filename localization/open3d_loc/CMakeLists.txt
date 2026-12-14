@@ -31,6 +31,8 @@ find_package(pcl_conversions REQUIRED)
 find_package(cv_bridge REQUIRED)
 find_package(image_transport REQUIRED)
 find_package(urdf REQUIRED)
+# R3：调用 fast_lio/srv/ResetPose 复位 FAST-LIO（仅恢复梯子在 LOST 时使用）
+find_package(fast_lio REQUIRED)
 
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(YAMLCPP REQUIRED yaml-cpp)
@@ -191,7 +193,11 @@ if(Open3D_LIBRARIES)
         set(Open3D_LIBRARIES ${FILTERED_O3D_LIBS})
 endif()
 
-include_directories(
+# 本包的 include 必须按 target 作用域给，不能用目录级 include_directories：
+# Open3D 预编译包自带一份旧版 gtest 头 (include/gtest/internal/gtest-port.h)，
+# 目录级 include 会泄漏进 ament_cmake_gtest 从源码编译的 gtest_vendor target，
+# 让 gtest-internal-inl.h 配上旧 gtest-port.h，编译报 Int32 未声明。
+set(OPEN3D_LOC_INCLUDE_DIRS
         include
         ${Open3D_INCLUDE_DIRS}
         ${PCL_INCLUDE_DIRS}
@@ -201,6 +207,7 @@ include_directories(
 
 # Build open3d_registration library
 add_library(open3d_registration src/open3d_registration/open3d_registration.cpp)
+target_include_directories(open3d_registration PRIVATE ${OPEN3D_LOC_INCLUDE_DIRS})
 target_link_libraries(open3d_registration ${Open3D_LIBRARIES} ${O3D_LIBCXX_LIBS})
 ament_target_dependencies(open3d_registration
         rclcpp
@@ -210,6 +217,7 @@ ament_target_dependencies(open3d_registration
 
 # Build open3d_conversions library
 add_library(open3d_conversions src/open3d_conversions/open3d_conversions.cpp)
+target_include_directories(open3d_conversions PRIVATE ${OPEN3D_LOC_INCLUDE_DIRS})
 target_link_libraries(open3d_conversions ${Open3D_LIBRARIES} ${O3D_LIBCXX_LIBS})
 ament_target_dependencies(open3d_conversions
         rclcpp
@@ -225,11 +233,13 @@ ament_target_dependencies(open3d_conversions
 
 # Build global_localization_node
 add_executable(global_localization_node src/global_localization.cpp)
+target_include_directories(global_localization_node PRIVATE ${OPEN3D_LOC_INCLUDE_DIRS})
 target_link_libraries(global_localization_node
         ${Open3D_LIBRARIES}
         ${O3D_LIBCXX_LIBS}
         open3d_registration
         open3d_conversions
+        fast_lio::fast_lio__rosidl_typesupport_cpp
 )
 ament_target_dependencies(global_localization_node
         rclcpp
@@ -282,6 +292,7 @@ if(BUILD_TESTING)
         # 定位健康状态机单测：纯 C++ 头文件，不依赖 ROS/ICP/Open3D
         find_package(ament_cmake_gtest REQUIRED)
         ament_add_gtest(test_loc_health test/test_loc_health.cpp)
+        target_include_directories(test_loc_health PRIVATE include)
         target_link_libraries(test_loc_health Eigen3::Eigen)
 endif()
 

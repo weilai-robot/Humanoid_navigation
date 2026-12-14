@@ -120,6 +120,15 @@ struct Config
     double r2_confirm_s = 6.0;         // 提交后等一次 ICP 接受的确认窗
     double r2_timeout_s = 30.0;        // 单次尝试软超时（级间检查，不抢占 Open3D 调用）
 
+    // R3：FAST-LIO 清图 + IMU 重初始化（LIO 自身发散时，改位姿无意义）
+    // 复位不清位姿（set_pose=false），只清 LIO 内部状态 + 局部图；
+    // 之后紧跟一次 R2 local，用「清图后新扫描」在精图上重新确认。
+    bool r3_enable = true;
+    double r3_max_age_s = 10.0;        // last_good 距现在最大年龄
+    int r3_max_attempts = 1;           // 每个 episode 的 R3 次数上限
+    double r3_min_interval_s = 5.0;    // 两次 R3 最小间隔
+    double suppress_after_reset_s = 2.0; // 复位后抑制状态迁移的窗口（无扫描期）
+
     // 静止窗（R1 准入；速度取 1.0 s 窗，路程/样本数取 static_hold_s 窗）
     double static_speed_mps = 0.05;
     double static_hold_s = 1.0;
@@ -176,11 +185,19 @@ struct Snapshot
 
     // 恢复梯子（R2）：仅 LOST 启动；成功提交后进入确认窗（r2_confirm）
     bool r2_enabled = false;
-    std::string recovery_stage = "none"; // none | r2_local | r2_global | r2_confirm
+    std::string recovery_stage = "none"; // none | r2_local | r2_global | r2_confirm | r3
     int r2_local_attempts = 0;
     int r2_global_attempts = 0;
     double r2_confirm_remaining_s = -1.0;
     std::string r2_block_reason = "not_evaluated";
+
+    // 恢复梯子（R3）：FAST-LIO 清图复位；复位后 suppress 窗
+    bool r3_enabled = false;
+    int r3_attempts = 0;
+    double last_r3_age_s = -1.0;
+    std::string r3_block_reason = "not_evaluated";
+    bool reset_suppressed = false;
+    double reset_suppress_remaining_s = -1.0;
 
     double map_T_base_x = 0.0;
     double map_T_base_y = 0.0;
@@ -211,6 +228,13 @@ struct R2Decision
     std::string reason = "not_evaluated";
 };
 
+/// @brief R3 判决：ok 时允许对 FAST-LIO 发起一次清图复位
+struct R3Decision
+{
+    bool ok = false;
+    std::string reason = "not_evaluated";
+};
+
 class HealthMonitor
 {
 public:
@@ -238,9 +262,11 @@ public:
         still_ = false;
         has_good_ = false;
         r1_attempts_ = 0;
+        r1_tried_ = false;
         last_r1_t_ = -1e9;
         last_r1_reason_ = "not_evaluated";
         ResetR2Locked();
+        ResetR3Locked();
         samples_.clear();
         odom_hist_.clear();
         jump_hist_.clear();
@@ -268,9 +294,11 @@ public:
         // 否则 R1 会把这个新位姿"恢复"回人工重定位之前的位置。
         has_good_ = false;
         r1_attempts_ = 0;
+        r1_tried_ = false;
         last_r1_t_ = -1e9;
         last_r1_reason_ = "not_evaluated";
         ResetR2Locked();
+        ResetR3Locked();
         has_ref_ = false; // 下一次 odom 重设 travel 基准
         samples_.clear();
     }
@@ -335,7 +363,8 @@ public:
                   WindowPathLocked(now, cfg_.static_hold_s) <= cfg_.static_path_m &&
                   CountSamplesLocked(now, cfg_.static_hold_s) >= cfg_.static_min_samples);
 
-        if (state_ == State::OK && phys_net > PhysThresholdLocked())
+        // R3 复位后无扫描期：odom 仍记流水但抑制迁移（plan §6.5）
+        if (state_ == State::OK && phys_net > PhysThresholdLocked() && !SuppressedLocked(now))
             EnterLocked(State::DEGRADED, "odom_phys", now);
     }
 
@@ -376,6 +405,10 @@ public:
             accept_streak_ = 0;
             ++fast_retry_count_;
         }
+
+        // R3 复位后无扫描期：流水照记，迁移延后到扫描恢复（suppress 窗结束后由下一次 attempt 判定）
+        if (SuppressedLocked(now))
+            return;
 
         const WindowStats st = StatsLocked();
 
@@ -450,6 +483,12 @@ public:
             return deny("recovery_disabled");
         if (!cfg_.r1_enable)
             return deny("r1_disabled");
+        // R3 已复位过：last_good 相对新 LIO 内参不再可信，R1 不再尝试（本 episode）
+        if (r3_attempts_ > 0)
+            return deny("after_r3");
+        // R3 复位后无扫描期：任何恢复动作都等扫描恢复（plan §6.5）
+        if (SuppressedLocked(now))
+            return deny("suppressed");
         // R2 提交后的确认窗里，R1 不得再用新 last_good 抢先提交一次：
         // 候选位姿等主 ICP 判定（确认/超时升级）后再恢复常规恢复流程。
         if (r2_confirming_)
@@ -461,26 +500,45 @@ public:
         if (!still_)
             return deny("not_still");
         if (now - good_t_ > cfg_.r1_max_age_s)
+        {
+            r1_tried_ = true; // last_good 过老：R1 本 episode 已无意义
             return deny("last_good_stale");
+        }
         if (pose_version != good_version_)
+        {
+            r1_tried_ = true; // 别的恢复已改过版本：last_good 不再对应当前位姿
             return deny("version_changed");
+        }
         if (r1_attempts_ >= cfg_.r1_max_attempts)
+        {
+            r1_tried_ = true;
             return deny("attempts_exhausted");
+        }
         if (r1_attempts_ > 0 && now - last_r1_t_ < cfg_.r1_min_interval_s)
             return deny("interval");
 
         const double net = std::hypot(cur_odom_T_base(0, 3) - good_odom_T_base_(0, 3),
                                       cur_odom_T_base(1, 3) - good_odom_T_base_(1, 3));
         if (net > cfg_.r1_max_odom_net_m)
+        {
+            r1_tried_ = true; // 移动越过 last_good：R1 永久不适用本轮
             return deny("odom_net");
+        }
         if (travel_since_ref_ > cfg_.r1_max_odom_travel_m)
+        {
+            r1_tried_ = true;
             return deny("odom_travel");
+        }
         const double good_yaw = std::atan2(good_odom_T_base_(1, 0), good_odom_T_base_(0, 0));
         const double cur_yaw = std::atan2(cur_odom_T_base(1, 0), cur_odom_T_base(0, 0));
         const double rot_deg = std::fabs(WrapDeg((cur_yaw - good_yaw) * 180.0 / kPi));
         if (rot_deg > cfg_.r1_max_rot_deg)
+        {
+            r1_tried_ = true;
             return deny("odom_rot");
+        }
 
+        r1_tried_ = true;
         d.ok = true;
         d.reason = "ok";
         last_r1_reason_ = "ok";
@@ -544,6 +602,9 @@ public:
             return deny("recovery_disabled");
         if (!cfg_.r2_enable)
             return deny("r2_disabled");
+        // R3 复位后无扫描期：不启动 R2（要等清图后的新扫描）
+        if (SuppressedLocked(now))
+            return deny("suppressed");
         if (r2_confirming_)
             return deny("confirming");
         if (!has_odom_ || now - last_odom_t_ > cfg_.r1_odom_fresh_s)
@@ -551,7 +612,8 @@ public:
         if (!still_)
             return deny("not_still");
 
-        const int local_left = cfg_.r2_local_attempts - r2_local_attempts_;
+        // 阶梯 R2_local×2 → R3 → R2_local×1：R3 成功后授予 1 次额外局部尝试
+        const int local_left = cfg_.r2_local_attempts - r2_local_attempts_ + r2_local_grant_;
         const int global_left = cfg_.r2_global_attempts - r2_global_attempts_;
         if (local_left <= 0 && global_left <= 0)
             return deny("attempts_exhausted");
@@ -578,7 +640,7 @@ public:
         }
         else
         {
-            if (r2_local_attempts_ >= cfg_.r2_local_attempts)
+            if (r2_local_attempts_ >= cfg_.r2_local_attempts + r2_local_grant_)
                 return false;
             ++r2_local_attempts_;
             r2_stage_ = "r2_local";
@@ -658,6 +720,108 @@ public:
         return f;
     }
 
+    /// @brief R3 准入（plan §5.6 / §6.5）
+    ///
+    /// R3 = 清 FAST-LIO 局部图 + IMU 重初始化，不动位姿。只在「LIO 自身发散、
+    /// 改 map_T_odom 也没用」时用；必须已经证明 R1 无效、R2 局部预算用尽
+    /// （阶梯 R1 → R2_local×2 → R3 → R2_local×1 → R2_global×1 → R4）。
+    R3Decision EvaluateR3(double now)
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        R3Decision d;
+        auto deny = [&](const char *r)
+        {
+            d.reason = r;
+            last_r3_reason_ = r;
+            return d;
+        };
+
+        if (!cfg_.enable)
+            return deny("disabled");
+        if (!armed_)
+            return deny("unarmed");
+        if (state_ != State::LOST)
+            return deny("state_not_lost");
+        if (!cfg_.recovery_enable)
+            return deny("recovery_disabled");
+        if (!cfg_.r3_enable)
+            return deny("r3_disabled");
+        if (SuppressedLocked(now))
+            return deny("suppressed");
+        if (r2_confirming_)
+            return deny("confirming");
+        if (!has_odom_ || now - last_odom_t_ > cfg_.r1_odom_fresh_s)
+            return deny("odom_stale");
+        if (!still_)
+            return deny("not_still");
+        if (!has_good_)
+            return deny("no_last_good");
+        if (now - good_t_ > cfg_.r3_max_age_s)
+            return deny("last_good_stale");
+        if (r3_attempts_ >= cfg_.r3_max_attempts)
+            return deny("attempts_exhausted");
+        if (r3_attempts_ > 0 && now - last_r3_t_ < cfg_.r3_min_interval_s)
+            return deny("interval");
+        // 台阶顺序：R1 先试（开启且未试过时不得越级）。
+        // 「试过」= 提交过，或已判定 R1 不适用（移动越过 last_good / 龄期过老 /
+        // 别的恢复已改版本）；单纯「现在不静止/odom 不新鲜」不算，等它。
+        if (cfg_.r1_enable && !r1_tried_)
+            return deny("r1_not_tried");
+        // R2 局部预算须先用尽（R2_local×2 在 R3 之前）
+        if (r2_local_attempts_ < cfg_.r2_local_attempts)
+            return deny("r2_local_pending");
+        // 全局预算未动：R3 只插在局部之后、全局之前
+        if (r2_global_attempts_ >= cfg_.r2_global_attempts)
+            return deny("global_exhausted");
+
+        d.ok = true;
+        d.reason = "ok";
+        last_r3_reason_ = "ok";
+        return d;
+    }
+
+    /// @brief 扣一次 R3 预算并置阶段；成功复位后授予 1 次额外 R2 local
+    bool BeginR3Attempt(double now)
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (!armed_ || state_ != State::LOST || r2_confirming_)
+            return false;
+        if (!cfg_.recovery_enable || !cfg_.r3_enable)
+            return false;
+        if (r3_attempts_ >= cfg_.r3_max_attempts)
+            return false;
+        ++r3_attempts_;
+        last_r3_t_ = now;
+        last_r3_reason_ = "running";
+        r2_stage_ = "r3";
+        ++r2_local_grant_; // R3 后紧跟的一次 R2 local 不计入原局部预算
+        return true;
+    }
+
+    /// @brief R3 复位成功：开抑制窗、清窗口内流水，状态不动（等新扫描重新判定）
+    void OnR3Committed(double now)
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        suppress_until_ = now + cfg_.suppress_after_reset_s;
+        r2_stage_ = "none";
+        last_r3_reason_ = "committed";
+        reject_streak_ = 0;
+        accept_streak_ = 0;
+        fast_retry_count_ = 0;
+        last_rejected_ = false;
+        jump_hist_.clear();
+        phys_hist_.clear();
+        last_data_t_ = now;
+    }
+
+    /// @brief R3 服务被拒/超时：记失败，预算不退（避免反复打 LIO）
+    void OnR3AttemptFailed(const std::string &reason)
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        r2_stage_ = "none";
+        last_r3_reason_ = reason;
+    }
+
     /// @brief G2 void（无新扫描 / 源点云空）：不迁移状态，但算一次数据面心跳
     void OnVoid(double now)
     {
@@ -674,6 +838,9 @@ public:
     {
         std::lock_guard<std::mutex> lk(mu_);
         if (!cfg_.enable || !armed_)
+            return;
+        // R3 复位后无扫描期：超时类迁移同样推迟（plan §6.5）
+        if (SuppressedLocked(now))
             return;
         // R2 确认窗超时：候选没有被主 ICP 接受 → 打 RECOVERY_FAIL(NO_CONFIRM)，
         // 不回滚候选位姿（回滚会让机器人带着错位继续跑），交给后续尝试/升级。
@@ -760,6 +927,13 @@ public:
         s.r2_confirm_remaining_s = r2_confirming_ ? std::max(0.0, r2_confirm_deadline_ - now) : -1.0;
         s.r2_block_reason = last_r2_reason_;
 
+        s.r3_enabled = cfg_.recovery_enable && cfg_.r3_enable;
+        s.r3_attempts = r3_attempts_;
+        s.last_r3_age_s = (r3_attempts_ > 0) ? (now - last_r3_t_) : -1.0;
+        s.r3_block_reason = last_r3_reason_;
+        s.reset_suppressed = SuppressedLocked(now);
+        s.reset_suppress_remaining_s = SuppressedLocked(now) ? (suppress_until_ - now) : -1.0;
+
         s.map_T_base_x = last_map_x_;
         s.map_T_base_y = last_map_y_;
         s.map_T_base_yaw_deg = WrapDeg(last_map_yaw_ * 180.0 / kPi);
@@ -823,10 +997,14 @@ private:
             reject_streak_ = 0;
             fast_retry_count_ = 0;
             last_rejected_ = false;
-            r1_attempts_ = 0; // 新 episode 重新给 R1/R2 预算
+            r1_attempts_ = 0; // 新 episode 重新给 R1/R2/R3 预算
+            r1_tried_ = false;
             ResetR2Locked();
+            ResetR3Locked();
         }
     }
+
+    bool SuppressedLocked(double now) const { return now < suppress_until_; }
 
     bool InnovationOkLocked(double m, double deg) const
     {
@@ -984,6 +1162,10 @@ private:
     int r1_attempts_ = 0;
     double last_r1_t_ = -1e9;
     std::string last_r1_reason_ = "not_evaluated";
+    // R1 是否已「试过」（提交过，或已判定本轮不适用：越过 last_good / 龄期过老 /
+    // 版本已变 / 预算用尽）。R3 准入要求 R1 先试——否则机器人走远后 R1 永远
+    // 不提交，R3 会被永久挡死。
+    bool r1_tried_ = false;
 
     // R2：局部/全局预算、阶段与确认窗
     int r2_local_attempts_ = 0;
@@ -1005,6 +1187,22 @@ private:
         r2_confirming_ = false;
         r2_confirm_deadline_ = 0.0;
         r2_confirm_failed_ = false;
+    }
+
+    // R3：清图复位预算、抑制窗与「R3 后额外一次 R2 local」授权
+    int r3_attempts_ = 0;
+    double last_r3_t_ = -1e9;
+    std::string last_r3_reason_ = "not_evaluated";
+    int r2_local_grant_ = 0;
+    double suppress_until_ = -1e9;
+
+    void ResetR3Locked()
+    {
+        r3_attempts_ = 0;
+        last_r3_t_ = -1e9;
+        last_r3_reason_ = "not_evaluated";
+        r2_local_grant_ = 0;
+        suppress_until_ = -1e9;
     }
 
     // map 系输出（仅状态上报用，不参与判定）

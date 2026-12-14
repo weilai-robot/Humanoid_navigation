@@ -37,6 +37,7 @@
   <depend>cv_bridge</depend>
   <depend>image_transport</depend>
   <depend>urdf</depend>
+  <depend>fast_lio</depend>
 
   <build_depend>message_runtime</build_depend>
 

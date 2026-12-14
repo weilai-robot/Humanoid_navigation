@@ -1,0 +1,14 @@
+# 保持位姿清图 + IMU 重初始化；set_pose=true 时同时把 LIO 位姿设为给定值
+bool set_pose
+float64 x
+float64 y
+float64 z
+float64 roll
+float64 pitch
+float64 yaw
+bool clear_map
+float64 max_speed_mps
+
+---
+bool success
+string message

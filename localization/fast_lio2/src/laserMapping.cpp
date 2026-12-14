@@ -56,6 +56,7 @@
 #include <sensor_msgs/msg/point_cloud2.hpp>
 #include <sensor_msgs/msg/imu.hpp>
 #include <std_srvs/srv/trigger.hpp>
+#include <fast_lio/srv/reset_pose.hpp>
 #include <tf2_ros/transform_broadcaster.h>
 #include <geometry_msgs/msg/transform_stamped.hpp>
 #include <geometry_msgs/msg/vector3.hpp>
@@ -953,6 +954,10 @@ public:
 
         map_save_srv_ = this->create_service<std_srvs::srv::Trigger>("map_save", std::bind(&LaserMappingNode::map_save_callback, this, std::placeholders::_1, std::placeholders::_2));
 
+        reset_pose_srv_ = this->create_service<fast_lio::srv::ResetPose>(
+            "fastlio/reset_pose",
+            std::bind(&LaserMappingNode::reset_pose_callback, this, std::placeholders::_1, std::placeholders::_2));
+
         RCLCPP_INFO(this->get_logger(), "Node init finished.");
     }
 
@@ -1137,6 +1142,72 @@ private:
         }
     }
 
+    // FAST-LIO 复位：保持/设定位姿、重初始化 IMU、清地图缓存。
+    // 供 open3d_loc 的 R3（ICP 失败源于 LIO 发散）调用。单线程 spin，
+    // 与 timer_callback 串行执行，无并发。
+    void reset_pose_callback(fast_lio::srv::ResetPose::Request::ConstSharedPtr req,
+                             fast_lio::srv::ResetPose::Response::SharedPtr res)
+    {
+        // 1) 静止校验：LIO 自己给出的速度，运动中复位会把运动模糊带进新树
+        state_point = kf.get_x();
+        if (req->max_speed_mps > 0 && state_point.vel.norm() > req->max_speed_mps)
+        {
+            res->success = false;
+            res->message = "moving";
+            RCLCPP_WARN(this->get_logger(),
+                        "FAST-LIO reset refused: |v|=%.3f m/s > max_speed_mps=%.3f",
+                        state_point.vel.norm(), req->max_speed_mps);
+            return;
+        }
+
+        // 2) 可选：把 LIO 位姿设为给定值（camera_init 系；roll/pitch/yaw 为弧度，
+        //    R = Rz(yaw)·Ry(pitch)·Rx(roll)）
+        if (req->set_pose)
+        {
+            M3D R_new = (Eigen::AngleAxisd(req->yaw, V3D::UnitZ()) *
+                         Eigen::AngleAxisd(req->pitch, V3D::UnitY()) *
+                         Eigen::AngleAxisd(req->roll, V3D::UnitX())).toRotationMatrix();
+            state_point.pos = V3D(req->x, req->y, req->z);
+            state_point.rot = SO3(R_new);
+            state_point.vel = V3D(0, 0, 0);
+            kf.change_x(state_point);
+        }
+
+        // 3) IMU 重初始化：IMU_init 会保留 pos/rot/vel、重估 bg、保留 ba
+        p_imu->RestartInitialization();
+
+        // 4) 清输入缓冲（订阅回调也锁 mtx_buffer，保持一致）
+        {
+            std::lock_guard<std::mutex> lk(mtx_buffer);
+            lidar_buffer.clear();
+            imu_buffer.clear();
+            time_buffer.clear();
+        }
+        lidar_pushed = false;
+        Measures = MeasureGroup();
+
+        // 5) 复位扫描/滤波标志：下一帧只重锚 first_lidar_time
+        flg_first_scan = true;
+        flg_EKF_inited = false;
+
+        // 6) 清地图（ikd 树 + 等待发布/保存缓存）
+        if (req->clear_map)
+        {
+            ikdtree.Reset();
+            Localmap_Initialized = false;
+            pcl_wait_pub->clear();
+            if (pcd_save_en)
+                pcl_wait_save->clear();
+        }
+
+        res->success = true;
+        res->message = req->clear_map ? "reset+clear" : "reset";
+        RCLCPP_WARN(this->get_logger(),
+                    "FAST-LIO reset: set_pose=%d clear_map=%d, position kept at (%.3f, %.3f, %.3f)",
+                    static_cast<int>(req->set_pose), static_cast<int>(req->clear_map),
+                    state_point.pos(0), state_point.pos(1), state_point.pos(2));
+    }
+
 private:
     rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr pubLaserCloudFull_;
     rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr pubLaserCloudFull_body_;
@@ -1152,6 +1223,7 @@ private:
     rclcpp::TimerBase::SharedPtr timer_;
     rclcpp::TimerBase::SharedPtr map_pub_timer_;
     rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr map_save_srv_;
+    rclcpp::Service<fast_lio::srv::ResetPose>::SharedPtr reset_pose_srv_;
 
     bool effect_pub_en = false, map_pub_en = false;
     int effect_feat_num = 0, frame_num = 0;
