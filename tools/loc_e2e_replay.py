@@ -42,8 +42,9 @@ dyaw, deg]`），只移动 map 侧位姿、不 bump pose_version，等价于「I
     由初始化/配准链产生，本工具验证的是检测→恢复的闭环而非错锁成因。
   - 恢复成功判据用 /loc_status 的 state=OK；恢复位姿误差用 map_T_base（2 Hz 采样，
     时间对齐精度 ±0.5 s）。误差的参照是**注入前位姿**，前提是该位姿本身正确；
-    若启动全局锁锁到了假峰（本仓 robot_lab 图在 180° yaw 对称下可复现），R2 找到
-    更优解会被误判成“恢复失败”。判读时须结合 map 侧独立证据（如
+    若启动全局锁给出的位姿与真实位姿不符（本次 stress 回放中可复现，独立锚点判别
+    见 docs/evidence/loc-robustness/start_anchor_20261212/），R2 找到更优解会被
+    误判成“恢复失败”。判读时须结合 map 侧独立证据（如
     tools/loc_map_ambiguity_check.py 的墙带重叠），不要只看向 pre 的误差。
   - 确认窗只持续到主 ICP 首次接受，可能短于 2 Hz 状态采样；confirm_seen 同时接受
     `recovery_stage=r2_confirm` 与 `r2_block_reason=confirmed` 两种证据。
