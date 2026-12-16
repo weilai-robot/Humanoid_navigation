@@ -44,6 +44,11 @@
 // 不改变 ICP 周期与任何现有输出，只在回调里走几个常量 false 分支。
 #include "open3d_loc/loc_health.hpp"
 
+// 定位事件留证（P3）：状态迁移 / 恢复 / 操作员重定位 / odom 跳变，逐条 JSON
+// 落盘（默认目录 $HOME/.ros/loc_incidents，按天分目录，.tmp+rename 原子可见）。
+// 仅在 loc_health_enable=true 时启用；关闭时 WriteIncident 直接返回。
+#include "open3d_loc/incident_log.hpp"
+
 class KalmanFilter
 {
 public:
@@ -157,15 +162,31 @@ public:
     ///        -> 重设 KF -> 强制下一轮重裁子图 -> 健康侧登记
     /// @param is_r2 true = R2 提交（进确认窗、LOST->DEGRADED），false = R1
     /// @return false = 版本已被别的写入者改变，本次放弃
+    /// 提交时刻的钟在函数内重取：R2 是阻塞数秒的调用，调用方手里的 now 可能
+    /// 比真实提交时刻早 3 s 以上（F2：degraded_since_ 回退 -> lost_hold 提前满）。
     bool CommitRecoveryPose(const Eigen::Matrix4d &map_T_odom_new,
                             const Eigen::Matrix4d &odom_T_base,
                             const std::string &reason,
-                            uint64_t expected_version, double now,
+                            uint64_t expected_version,
                             bool is_r2 = false);
 
     /// @brief 调试注错（仅 loc_debug_enable=true 时订阅）：向 odom2map 平移/偏航叠加偏移
     ///        消息 = [dx, dy, dyaw_deg]；不动 pose_version（R1 版本校验才能通过）
     void CallbackDebugCorruptPose(const std_msgs::msg::Float64MultiArray::SharedPtr msg);
+
+    /// @brief 事件留证：当前位姿快照（与 ICP 接受 / 恢复提交同一把锁）
+    ///        loc_initialized_=false 时三个矩阵全部写 null，不伪造单位阵
+    loc_incident::Poses IncidentPoses();
+
+    /// @brief 事件留证：按当前健康快照构造 Event（state 取此刻状态）
+    loc_incident::Event MakeIncident(const std::string &event,
+                                     const std::string &reason, double t_ros);
+    /// @brief 事件留证：显式指定事件状态（迁移事件用 tr.to，避免与「此刻状态」混淆）
+    loc_incident::Event MakeIncident(const std::string &event, loc_health::State state,
+                                     const std::string &reason, double t_ros);
+
+    /// @brief 事件留证：补 poses 并落盘；未启用时零写入，IO 失败只节流告警
+    void WriteIncident(loc_incident::Event ev);
 
     /// @brief 欧拉角转mat3x3（度；R = Rx(roll)*Ry(pitch)*Rz(yaw)）
     /// @param euler
@@ -318,6 +339,15 @@ private:
     rclcpp::TimerBase::SharedPtr timer_loc_status_;
     /// @brief 位姿版本号：每次接受 ICP / 操作员重定位 +1（供事件取证对账）
     std::atomic<uint64_t> pose_version_{0};
+
+    /// @brief 事件留证写入器（loc_health_enable=true 时启用；关闭时零写入）
+    loc_incident::Writer incident_;
+    std::string loc_incident_dir_;
+    /// @brief 单帧 odom 跳变阈值（与健康机 single_frame_jump_m 同源，用于 JUMP_SUSPECT）
+    double single_frame_jump_m_ = 0.30;
+    double last_jump_incident_t_ = -1e9;
+    double last_deferred_incident_t_ = -1e9;
+    double last_incident_write_warn_t_ = -1e9;
 
     /// @brief 当前定位overlap，confidence
     double loc_fitness_;
@@ -543,6 +573,8 @@ GloabalLocalization::GloabalLocalization() : Node("global_loc_node"),
     this->declare_parameter<double>("loc_recovery_r3_timeout_s", 5.0);
     this->declare_parameter<double>("loc_health_suppress_after_reset_s", 2.0);
     this->declare_parameter<bool>("loc_debug_enable", false);
+    // 事件留证目录（空 => $HOME/.ros/loc_incidents；按天分目录，.tmp+rename 原子可见）
+    this->declare_parameter<std::string>("loc_incident_dir", "");
 
     this->get_parameter("loc_health_enable", health_cfg.enable);
     this->get_parameter("loc_status_period_s", loc_status_period_s_);
@@ -594,6 +626,7 @@ GloabalLocalization::GloabalLocalization() : Node("global_loc_node"),
     this->get_parameter("loc_recovery_r3_timeout_s", loc_recovery_r3_timeout_s_);
     this->get_parameter("loc_health_suppress_after_reset_s", health_cfg.suppress_after_reset_s);
     this->get_parameter("loc_debug_enable", loc_debug_enable_);
+    this->get_parameter("loc_incident_dir", loc_incident_dir_);
     health_cfg.recovery_enable = loc_recovery_enable_;
 
     // R2 参数兜底：0 = 沿用与启动/常规 ICP 同源的阈值（避免两套阈值漂移）；
@@ -653,6 +686,9 @@ GloabalLocalization::GloabalLocalization() : Node("global_loc_node"),
         health_cfg.ok_accept_streak = 1;
     health_.Configure(health_cfg);
     loc_health_enable_ = health_cfg.enable;
+    single_frame_jump_m_ = health_cfg.single_frame_jump_m;
+    // 事件留证随健康状态机开关：关闭时 WriteIncident 直接返回，零文件、零 IO。
+    incident_.Configure(loc_incident_dir_, loc_health_enable_);
 
     /// R3 客户端：恢复与 R3 都开启时创建。服务不在（FAST-LIO 未起 / 未装新包）时
     /// TryRecoveryR3 按「服务未就绪」跳过且不扣预算，R2 全局仍可用。
@@ -712,6 +748,9 @@ GloabalLocalization::GloabalLocalization() : Node("global_loc_node"),
                         "-> R2_global x%d; max_age=%.1fs interval=%.1fs",
                         health_cfg.r2_local_attempts, health_cfg.r2_global_attempts,
                         health_cfg.r3_max_age_s, health_cfg.r3_min_interval_s);
+        RCLCPP_WARN(this->get_logger(),
+                    "loc incident log ENABLED: dir=%s (per-day subdir, .tmp+rename)",
+                    incident_.directory().c_str());
     }
     else
     {
@@ -1550,10 +1589,15 @@ void GloabalLocalization::CallbackInitialPose(const geometry_msgs::msg::PoseWith
     const Eigen::Matrix4d mat_baselink2odom_snap = mat_baselink2odom_;
     const Eigen::Matrix4d mat_odom2map_new = mat_initialpose_ * mat_baselink2odom_snap.inverse();
 
-    lock_mat_odom2map_.lock();
-    mat_odom2map_ = mat_odom2map_new;
-    mat_odom2map_kalman_ = mat_odom2map_new;
-    lock_mat_odom2map_.unlock();
+    const uint64_t old_version = pose_version_.load();
+    Eigen::Matrix4d old_map_T_odom;
+    {
+        std::lock_guard<std::mutex> lk(lock_mat_odom2map_);
+        old_map_T_odom = mat_odom2map_;
+        mat_odom2map_ = mat_odom2map_new;
+        mat_odom2map_kalman_ = mat_odom2map_new;
+    }
+    const Eigen::Matrix4d old_map_T_base = mat_baselink2map_;
     mat_baselink2map_ = mat_initialpose_;
     last_loc_ = Eigen::Vector3d(0, 0, -5000); // 强制下一轮重裁 submap
 
@@ -1561,6 +1605,26 @@ void GloabalLocalization::CallbackInitialPose(const geometry_msgs::msg::PoseWith
     pose_version_.fetch_add(1);
     if (loc_health_enable_)
     {
+        /// 留证：点击位姿 + 新旧 map_T_odom / map_T_base（poses{} 里是新值）
+        auto ev = MakeIncident("OPERATOR_INITIALPOSE", "manual_initialpose",
+                               this->now().seconds());
+        ev.Num("click_x", mat_initialpose_(0, 3), 3)
+            .Num("click_y", mat_initialpose_(1, 3), 3)
+            .Num("click_z", mat_initialpose_(2, 3), 3)
+            .Num("click_yaw_deg",
+                 std::atan2(mat_initialpose_(1, 0), mat_initialpose_(0, 0)) * 180.0 / PI, 2)
+            .Num("old_map_T_odom_x", old_map_T_odom(0, 3), 3)
+            .Num("old_map_T_odom_y", old_map_T_odom(1, 3), 3)
+            .Num("old_map_T_odom_yaw_deg",
+                 std::atan2(old_map_T_odom(1, 0), old_map_T_odom(0, 0)) * 180.0 / PI, 2)
+            .Num("old_map_T_base_x", old_map_T_base(0, 3), 3)
+            .Num("old_map_T_base_y", old_map_T_base(1, 3), 3)
+            .Num("old_map_T_base_yaw_deg",
+                 std::atan2(old_map_T_base(1, 0), old_map_T_base(0, 0)) * 180.0 / PI, 2)
+            .Int("pose_version_old", static_cast<long long>(old_version))
+            .Int("pose_version_new", static_cast<long long>(pose_version_.load()));
+        WriteIncident(ev);
+
         health_.ForceOk(this->now().seconds(), "initialpose");
         PublishLocStatus();
     }
@@ -1613,6 +1677,9 @@ void GloabalLocalization::PublishLocStatus()
         RCLCPP_ERROR(this->get_logger(),
                      "[loc_health] RECOVERY_FAIL(NO_CONFIRM) R2 提交位姿在 %.1f s 窗内未被 ICP 接受，升级恢复失败",
                      loc_recovery_r2_confirm_s_);
+        auto ev = MakeIncident("RECOVERY_FAIL", "NO_CONFIRM", now);
+        ev.Str("stage", "r2_confirm").Num("confirm_window_s", loc_recovery_r2_confirm_s_, 1);
+        WriteIncident(ev);
     }
 
     /// 迁移事件：立即落日志（DEGRADED=WARN / LOST=ERROR / 回 OK=INFO），并随后发一帧状态
@@ -1634,12 +1701,31 @@ void GloabalLocalization::PublishLocStatus()
             RCLCPP_INFO(this->get_logger(), "[loc_health] %s -> OK (%s) t=%.3f",
                         loc_health::StateName(tr.from), tr.reason.c_str(), tr.t);
         }
+
+        /// 迁移事件留证：state 用 tr.to（不是「此刻状态」，避免同 tick 多次迁移被抹平）
+        const char *ev_name = tr.to == loc_health::State::LOST
+                                  ? "LOST_ENTER"
+                                  : (tr.to == loc_health::State::DEGRADED ? "DEGRADED_ENTER" : "OK_ENTER");
+        auto ev = MakeIncident(ev_name, tr.to, tr.reason, tr.t);
+        ev.Str("from_state", loc_health::StateName(tr.from)).Num("t_event", tr.t, 3);
+        WriteIncident(ev);
     }
 
     if (!pub_loc_status_)
         return;
 
     const loc_health::Snapshot s = health_.Get(now, loc_initialized_, pose_version_.load());
+
+    /// odom 单帧跳变留证（5 s 节流：odom_jump_m 是 5 s 窗内最大值，不节流会连写数条）
+    if (s.odom_jump_m > single_frame_jump_m_ && now - last_jump_incident_t_ > 5.0)
+    {
+        last_jump_incident_t_ = now;
+        auto ev = MakeIncident("JUMP_SUSPECT", s.state, "odom_single_frame_jump", now);
+        ev.Num("threshold_m", single_frame_jump_m_, 3)
+            .Num("odom_net_m", s.odom_net_m, 3)
+            .Num("odom_rot_deg", s.odom_rot_deg, 2);
+        WriteIncident(ev);
+    }
 
     diagnostic_msgs::msg::DiagnosticArray arr;
     arr.header.stamp = this->now();
@@ -1680,6 +1766,8 @@ void GloabalLocalization::PublishLocStatus()
     kv_d("fitness_med", s.fitness_med, 4);
     kv_i("window_samples", s.window_samples);
     kv_d("accept_rate", s.accept_rate, 4);
+    // 边缘接受占比（仅观测）：高值 = 接受棘轮，定位误差可能已在悄悄增长
+    kv_d("marginal_accept_frac", s.marginal_accept_frac, 4);
     kv_i("accept_count", s.accept_count);
     kv_i("reject_count", s.reject_count);
     kv_i("reject_streak", s.reject_streak);
@@ -1745,14 +1833,42 @@ bool GloabalLocalization::TryRecoveryR1(double now)
     if (!d.ok)
         return false;
 
-    if (!CommitRecoveryPose(d.map_T_odom, odom_T_base, "R1", ver, now))
+    {
+        auto ev = MakeIncident("RECOVERY_ATTEMPT", "r1_last_good", now);
+        ev.Str("stage", "r1")
+            .Num("seed_map_T_odom_x", d.map_T_odom(0, 3), 3)
+            .Num("seed_map_T_odom_y", d.map_T_odom(1, 3), 3)
+            .Num("odom_T_base_x", odom_T_base(0, 3), 3)
+            .Num("odom_T_base_y", odom_T_base(1, 3), 3)
+            .Int("expected_version", static_cast<long long>(ver))
+            .Num("last_good_age_s", health_.Get(now, loc_initialized_, ver).last_good_age_s, 2);
+        WriteIncident(ev);
+    }
+
+    if (!CommitRecoveryPose(d.map_T_odom, odom_T_base, "R1", ver))
     {
         /// 版本在判定与提交之间被其他写入者（ICP 接受 / initialpose）改掉，
         /// 放弃本次提交；下一拍重新判定（通常是 version_changed）。
         RCLCPP_WARN(this->get_logger(),
                     "[loc_recovery] R1 commit skipped: pose_version changed (%llu -> %llu)",
                     (unsigned long long)ver, (unsigned long long)pose_version_.load());
+        auto ev = MakeIncident("RECOVERY_FAIL", "commit_version_changed",
+                               this->now().seconds());
+        ev.Str("stage", "r1")
+            .Int("expected_version", static_cast<long long>(ver))
+            .Int("actual_version", static_cast<long long>(pose_version_.load()));
+        WriteIncident(ev);
         return false;
+    }
+
+    {
+        auto ev = MakeIncident("RECOVERY_COMMIT", "r1_last_good", this->now().seconds());
+        ev.Str("stage", "r1")
+            .Int("old_version", static_cast<long long>(ver))
+            .Int("new_version", static_cast<long long>(pose_version_.load()))
+            .Num("map_T_odom_x", d.map_T_odom(0, 3), 3)
+            .Num("map_T_odom_y", d.map_T_odom(1, 3), 3);
+        WriteIncident(ev);
     }
     return true;
 }
@@ -1760,7 +1876,7 @@ bool GloabalLocalization::TryRecoveryR1(double now)
 bool GloabalLocalization::CommitRecoveryPose(const Eigen::Matrix4d &map_T_odom_new,
                                              const Eigen::Matrix4d &odom_T_base,
                                              const std::string &reason,
-                                             uint64_t expected_version, double now,
+                                             uint64_t expected_version,
                                              bool is_r2)
 {
     /// 提交契约（plan §5.7）：版本校验 -> 写两个 odom2map -> 派生 baselink2map
@@ -1798,10 +1914,13 @@ bool GloabalLocalization::CommitRecoveryPose(const Eigen::Matrix4d &map_T_odom_n
     /// 健康侧登记：last_good 换成新位姿、清连续拒收与 odom 基准。
     /// R1 = 「回已知好的位姿」，次数记在 R1 预算；R2 = 「有界重定位」，
     /// 提交后进入确认窗（等一次主 ICP 接受），LOST -> DEGRADED，不扣 R1 预算。
+    /// F2：钟在这里重取。调用方的 now 是发起 R2 之前的时刻（阻塞可达数秒），
+    /// 拿它登记 degraded_since_ 会让 degraded_hold 虚增、假性提前进 LOST。
+    const double t_commit = this->now().seconds();
     if (is_r2)
-        health_.OnR2Committed(map_T_base_new, odom_T_base, new_version, now);
+        health_.OnR2Committed(map_T_base_new, odom_T_base, new_version, t_commit);
     else
-        health_.OnRecoveryCommitted(map_T_base_new, odom_T_base, new_version, now);
+        health_.OnRecoveryCommitted(map_T_base_new, odom_T_base, new_version, t_commit);
 
     RCLCPP_WARN(this->get_logger(),
                 "[loc_recovery] %s commit: map_T_base=[%.3f %.3f %.3f yaw=%.1fdeg] "
@@ -1827,6 +1946,23 @@ void GloabalLocalization::MaybeRunRecovery(double now)
     if (TryRecoveryR3(now))
         return;
     TryRecoveryR2(now);
+
+    /// LOST 但等不到静止窗：恢复梯子只能等机器停稳。10 s 节流留证一条，
+    /// 复盘时能回答「为什么一直没恢复」而不是只看日志无从下手。
+    const loc_health::Snapshot s = health_.Get(now, loc_initialized_, pose_version_.load());
+    if (s.state == loc_health::State::LOST && !s.still &&
+        now - last_deferred_incident_t_ > 10.0)
+    {
+        last_deferred_incident_t_ = now;
+        auto ev = MakeIncident("DEFERRED_NO_STATIC", s.state,
+                               "recovery_deferred_no_static_window", now);
+        ev.Num("odom_speed_mps", s.odom_speed_mps, 3)
+            .Num("odom_net_m", s.odom_net_m, 3)
+            .Num("last_accept_age_s", s.last_accept_age_s, 2)
+            .Num("last_good_age_s", s.last_good_age_s, 2)
+            .Str("recovery_stage", s.recovery_stage);
+        WriteIncident(ev);
+    }
 }
 
 std::shared_ptr<open3d::geometry::PointCloud> GloabalLocalization::CropMapAround(
@@ -1941,6 +2077,9 @@ void GloabalLocalization::TryRecoveryR2(double now)
         if (pcd_scan_cur_->IsEmpty())
         {
             health_.OnR2AttemptFailed("no_scan");
+            auto ev = MakeIncident("RECOVERY_FAIL", "no_scan", now);
+            ev.Str("stage", "r2_precheck").Bool("budget_charged", false);
+            WriteIncident(ev);
             return;
         }
         *scan = *pcd_scan_cur_;
@@ -1951,6 +2090,10 @@ void GloabalLocalization::TryRecoveryR2(double now)
     {
         /// 扫描本身太小不扣预算：这是数据问题，不是“重定位试过一次”
         health_.OnR2AttemptFailed("source_too_small");
+        auto ev = MakeIncident("RECOVERY_FAIL", "source_too_small", now);
+        ev.Str("stage", "r2_precheck").Bool("budget_charged", false)
+            .Int("source_points", source ? static_cast<long long>(source->points_.size()) : 0);
+        WriteIncident(ev);
         return;
     }
 
@@ -1962,10 +2105,18 @@ void GloabalLocalization::TryRecoveryR2(double now)
     auto timed_out = [&]() { return (this->now().seconds() - t_start) > loc_recovery_r2_timeout_s_; };
     auto fail = [&](const std::string &reason) {
         health_.OnR2AttemptFailed(reason);
+        const double elapsed = this->now().seconds() - t_start;
         RCLCPP_WARN(this->get_logger(),
                     "[loc_recovery] R2 %s attempt failed: %s (elapsed %.1fs)",
-                    mode_global ? "GLOBAL" : "LOCAL", reason.c_str(),
-                    this->now().seconds() - t_start);
+                    mode_global ? "GLOBAL" : "LOCAL", reason.c_str(), elapsed);
+        // 钟在阻塞后重取：now 是发起配准前的时刻（F2 审计口径）
+        auto ev = MakeIncident("RECOVERY_FAIL", reason, this->now().seconds());
+        ev.Str("stage", mode_global ? "r2_global" : "r2_local")
+            .Num("elapsed_s", elapsed, 2)
+            .Num("timeout_s", loc_recovery_r2_timeout_s_, 1)
+            .Bool("over_budget", elapsed > loc_recovery_r2_timeout_s_)
+            .Bool("budget_charged", true);
+        WriteIncident(ev);
     };
 
     RCLCPP_WARN(this->get_logger(),
@@ -1998,6 +2149,22 @@ void GloabalLocalization::TryRecoveryR2(double now)
     {
         fail("target_empty");
         return;
+    }
+
+    /// 留证：真正开始配准（此时 mode_global 已是「局部裁图回退后」的有效档位）
+    {
+        auto ev = MakeIncident("RECOVERY_ATTEMPT", "r2_bounded", now);
+        ev.Str("stage", mode_global ? "r2_global" : "r2_local")
+            .Str("requested_mode", d.global ? "global" : "local")
+            .Bool("fallback_to_global", !d.global && mode_global)
+            .Num("seed_map_T_base_x", map_T_base0(0, 3), 3)
+            .Num("seed_map_T_base_y", map_T_base0(1, 3), 3)
+            .Num("seed_map_T_base_yaw_deg",
+                 std::atan2(map_T_base0(1, 0), map_T_base0(0, 0)) * 180.0 / PI, 2)
+            .Int("snap_version", static_cast<long long>(ver))
+            .Int("source_points", static_cast<long long>(source->points_.size()))
+            .Int("target_points", static_cast<long long>(target->points_.size()));
+        WriteIncident(ev);
     }
 
     /// FPFH 的距离域和体素域要保持一致：跟启动全局搜索一样取 max(voxelsize_fine_, 0.2)
@@ -2153,10 +2320,37 @@ void GloabalLocalization::TryRecoveryR2(double now)
     }
 
     if (!CommitRecoveryPose(M_c, odom_T_base, mode_global ? "R2_GLOBAL" : "R2_LOCAL",
-                            ver, now, /*is_r2=*/true))
+                            ver, /*is_r2=*/true))
     {
         health_.OnR2AttemptFailed("commit_version_changed");
+        auto ev = MakeIncident("RECOVERY_FAIL", "commit_version_changed",
+                               this->now().seconds());
+        ev.Str("stage", mode_global ? "r2_global" : "r2_local")
+            .Int("expected_version", static_cast<long long>(ver))
+            .Int("actual_version", static_cast<long long>(pose_version_.load()))
+            .Bool("budget_charged", true);
+        WriteIncident(ev);
         return;
+    }
+
+    {
+        auto ev = MakeIncident("RECOVERY_COMMIT", "r2_bounded", this->now().seconds());
+        ev.Str("stage", mode_global ? "r2_global" : "r2_local")
+            .Int("old_version", static_cast<long long>(ver))
+            .Int("new_version", static_cast<long long>(pose_version_.load()))
+            .Num("fitness_a", fit_a, 4)
+            .Num("fitness_b", fit_b, 4)
+            .Num("fitness_c", fit_c, 4)
+            .Num("gate_a", loc_recovery_r2_fpfh_fitness_, 4)
+            .Num("gate_b", loc_recovery_r2_icp_fitness_, 4)
+            .Num("gate_c", threshold_fitness_, 4)
+            .Num("map_T_base_x", map_T_base_final(0, 3), 3)
+            .Num("map_T_base_y", map_T_base_final(1, 3), 3)
+            .Num("map_T_base_yaw_deg",
+                 std::atan2(map_T_base_final(1, 0), map_T_base_final(0, 0)) * 180.0 / PI, 2)
+            .Num("elapsed_s", this->now().seconds() - t_start, 2)
+            .Num("confirm_window_s", loc_recovery_r2_confirm_s_, 1);
+        WriteIncident(ev);
     }
 
     RCLCPP_WARN(this->get_logger(),
@@ -2192,6 +2386,15 @@ bool GloabalLocalization::TryRecoveryR3(double now)
     if (!health_.BeginR3Attempt(now))
         return false;
 
+    {
+        auto ev = MakeIncident("RECOVERY_ATTEMPT", "r3_fastlio_reset", now);
+        ev.Str("stage", "r3")
+            .Bool("set_pose", false)
+            .Bool("clear_map", true)
+            .Num("timeout_s", loc_recovery_r3_timeout_s_, 1);
+        WriteIncident(ev);
+    }
+
     auto req = std::make_shared<fast_lio::srv::ResetPose::Request>();
     req->set_pose = false; /// 不前推、不回退：只在当前 LIO 位姿上清图 + IMU 重初始化
     req->x = req->y = req->z = 0.0;
@@ -2224,6 +2427,9 @@ bool GloabalLocalization::TryRecoveryR3(double now)
                      "(no retry until still + cooldown)",
                      loc_recovery_r3_timeout_s_,
                      cli_fastlio_reset_pose_->get_service_name());
+        auto ev = MakeIncident("RECOVERY_FAIL", "timeout", this->now().seconds());
+        ev.Str("stage", "r3").Num("timeout_s", loc_recovery_r3_timeout_s_, 1);
+        WriteIncident(ev);
         return true;
     }
 
@@ -2236,6 +2442,9 @@ bool GloabalLocalization::TryRecoveryR3(double now)
     {
         health_.OnR3AttemptFailed("service_exception");
         RCLCPP_ERROR(this->get_logger(), "[loc_recovery] R3 service exception: %s", e.what());
+        auto ev = MakeIncident("RECOVERY_FAIL", "service_exception", this->now().seconds());
+        ev.Str("stage", "r3").Str("exception", e.what());
+        WriteIncident(ev);
         return true;
     }
 
@@ -2247,6 +2456,10 @@ bool GloabalLocalization::TryRecoveryR3(double now)
         RCLCPP_WARN(this->get_logger(),
                     "[loc_recovery] R3 refused: %s (elapsed %.0f ms) — ladder continues",
                     why.c_str(), (this->now().seconds() - t_start) * 1000.0);
+        auto ev = MakeIncident("RECOVERY_FAIL", why, this->now().seconds());
+        ev.Str("stage", "r3")
+            .Num("elapsed_ms", (this->now().seconds() - t_start) * 1000.0, 0);
+        WriteIncident(ev);
         return true;
     }
 
@@ -2262,6 +2475,12 @@ bool GloabalLocalization::TryRecoveryR3(double now)
                 "/Odometry|/cloud_registered; health suppressed %.1fs; then R2 local x1 on fresh scan",
                 resp->message.c_str(), (t_committed - t_start) * 1000.0,
                 s.reset_suppress_remaining_s);
+    auto ev = MakeIncident("RECOVERY_COMMIT", "r3_fastlio_reset", t_committed);
+    ev.Str("stage", "r3")
+        .Num("elapsed_ms", (t_committed - t_start) * 1000.0, 0)
+        .Str("message", resp->message)
+        .Num("reset_suppress_remaining_s", s.reset_suppress_remaining_s, 2);
+    WriteIncident(ev);
     return true;
 }
 
@@ -2303,6 +2522,75 @@ void GloabalLocalization::CallbackDebugCorruptPose(const std_msgs::msg::Float64M
                 mat_baselink2map_(0, 3), mat_baselink2map_(1, 3),
                 std::atan2(mat_baselink2map_(1, 0), mat_baselink2map_(0, 0)) * 180.0 / PI,
                 (unsigned long long)pose_version_.load());
+}
+
+loc_incident::Poses GloabalLocalization::IncidentPoses()
+{
+    loc_incident::Poses p;
+    std::lock_guard<std::mutex> lk(lock_mat_odom2map_);
+    /// 启动完成前不伪造位姿：三个矩阵一律 null（读者能区分「没有」和「单位阵」）
+    if (!loc_initialized_)
+        return p;
+    p.map_T_odom = mat_odom2map_;
+    p.map_T_base = mat_baselink2map_;
+    p.odom_T_base = mat_baselink2odom_;
+    p.map_T_odom_valid = true;
+    p.map_T_base_valid = true;
+    p.odom_T_base_valid = true;
+    return p;
+}
+
+loc_incident::Event GloabalLocalization::MakeIncident(const std::string &event,
+                                                     const std::string &reason, double t_ros)
+{
+    const double now = this->now().seconds();
+    const loc_health::Snapshot s = health_.Get(now, loc_initialized_, pose_version_.load());
+    return MakeIncident(event, s.state, reason, t_ros);
+}
+
+loc_incident::Event GloabalLocalization::MakeIncident(const std::string &event,
+                                                     loc_health::State state,
+                                                     const std::string &reason, double t_ros)
+{
+    const double now = this->now().seconds();
+    const loc_health::Snapshot s = health_.Get(now, loc_initialized_, pose_version_.load());
+    loc_incident::Event ev(event, loc_health::StateName(state), reason, t_ros);
+    /// 每条事件都带上判定依据（与 /loc_status 同源），复盘时不必再翻日志对齐时刻
+    ev.Int("pose_version", static_cast<long long>(pose_version_.load()))
+        .Bool("loc_initialized", loc_initialized_)
+        .Bool("armed", s.armed)
+        .Num("fitness", s.fitness, 4)
+        .Num("fitness_med", s.fitness_med, 4)
+        .Num("accept_rate", s.accept_rate, 3)
+        .Num("marginal_accept_frac", s.marginal_accept_frac, 3)
+        .Int("accept_streak", s.accept_streak)
+        .Int("reject_streak", s.reject_streak)
+        .Int("window_samples", s.window_samples)
+        .Num("last_accept_age_s", s.last_accept_age_s, 3)
+        .Num("odom_jump_m", s.odom_jump_m, 3)
+        .Num("odom_phys_peak_m", s.odom_phys_peak_m, 3)
+        .Num("odom_speed_mps", s.odom_speed_mps, 3)
+        .Bool("still", s.still)
+        .Num("last_good_age_s", s.last_good_age_s, 2)
+        .Str("recovery_stage", s.recovery_stage);
+    return ev;
+}
+
+void GloabalLocalization::WriteIncident(loc_incident::Event ev)
+{
+    if (!incident_.enabled())
+        return;
+    ev.SetPoses(IncidentPoses());
+    std::string err;
+    if (!incident_.Write(ev, &err))
+    {
+        const double now = this->now().seconds();
+        if (now - last_incident_write_warn_t_ > 5.0)
+        {
+            last_incident_write_warn_t_ = now;
+            RCLCPP_WARN(this->get_logger(), "[loc_incident] write failed: %s", err.c_str());
+        }
+    }
 }
 
 double GloabalLocalization::ComputeMotionDis(const Eigen::Vector3d &a, const Eigen::Vector3d &b)

@@ -9,7 +9,20 @@ from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument
 from launch.substitutions import LaunchConfiguration, PathJoinSubstitution
 from launch_ros.actions import Node
+from launch_ros.parameter_descriptions import ParameterValue
 from launch_ros.substitutions import FindPackageShare
+
+
+def _bool_arg(name, default, description):
+    """Humble 下 bool 参数必须显式声明 value_type，否则节点收到字符串被拒。"""
+    return DeclareLaunchArgument(
+        name, default_value=default, description=description,
+        choices=['true', 'false']
+    )
+
+
+def _str_arg(name, default, description):
+    return DeclareLaunchArgument(name, default_value=default, description=description)
 
 
 def generate_launch_description():
@@ -19,6 +32,22 @@ def generate_launch_description():
         'use_sim_time',
         default_value='true',
         description='仿真默认用 /clock；真机请用 open3d_loc_x1_real.launch.py'
+    )
+    loc_health_enable_arg = _bool_arg(
+        'loc_health_enable', 'false',
+        '定位健康状态机（/loc_status + 事件留证）；默认关闭 = 完全回到现状'
+    )
+    loc_recovery_enable_arg = _bool_arg(
+        'loc_recovery_enable', 'false',
+        '恢复梯子 master（R1/R2/R3/R4）；隐含要求 health 开启'
+    )
+    loc_debug_enable_arg = _bool_arg(
+        'loc_debug_enable', 'false',
+        '订阅 /loc/debug/corrupt_pose 注入定位偏差（仅演练用）'
+    )
+    loc_incident_dir_arg = _str_arg(
+        'loc_incident_dir', '',
+        '事件 JSON 目录；空 ⇒ $HOME/.ros/loc_incidents'
     )
 
     config_file = PathJoinSubstitution([
@@ -95,7 +124,16 @@ def generate_launch_description():
                 'kalman_estimatedMeasVar2': 0.02,
                 'confidence_loc_th': 0.7,
                 'dis_updatemap': 3.5,
-                'use_sim_time': LaunchConfiguration('use_sim_time')
+                'use_sim_time': LaunchConfiguration('use_sim_time'),
+                # 定位健康/恢复/注错（默认全关；Step 6 演练时按需打开）
+                'loc_health_enable': ParameterValue(
+                    LaunchConfiguration('loc_health_enable'), value_type=bool),
+                'loc_recovery_enable': ParameterValue(
+                    LaunchConfiguration('loc_recovery_enable'), value_type=bool),
+                'loc_debug_enable': ParameterValue(
+                    LaunchConfiguration('loc_debug_enable'), value_type=bool),
+                'loc_incident_dir': ParameterValue(
+                    LaunchConfiguration('loc_incident_dir'), value_type=str),
             }
         ]
     )
@@ -123,6 +161,10 @@ def generate_launch_description():
     return LaunchDescription([
         use_sim_time_arg,
         map_file_arg,
+        loc_health_enable_arg,
+        loc_recovery_enable_arg,
+        loc_debug_enable_arg,
+        loc_incident_dir_arg,
         # static_tf_camera_init2odom,
         # static_tf_imulink2baselink,
         static_tf_base_center,

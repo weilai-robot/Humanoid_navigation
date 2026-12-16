@@ -132,17 +132,26 @@ message(STATUS "Open3D: found at ${Open3D_DIR}")
 # Open3D 的 Open3DTargets.cmake 硬编码了若干绝对路径依赖，这些路径在本机
 # 的 C++ 预编译包 (open3d141, cxx11 ABI) 里并不成立:
 #   - librt.so   : Ubuntu 22.04+ 已合并进 libc
-#   - libc++.so / libc++abi.so : 预编译包实际用 libstdc++ 构建
-#     (libOpen3D.a 中零 std::__1 符号)，本机也没有这两个库
-# 因此统一从 imported targets 和 Open3D_LIBRARIES 中剔除这些条目。
-# 若某些机器上确为 libc++ 构建的包，下面仍会探测并显式链接 libc++。
+#   - libc++.so / libc++abi.so : Open3D 官方 C++ 预编译包有 libstdc++ 与 libc++
+#     两种 ABI。本仓使用的 0.19 二进制是 libc++ 构建（libOpen3D.so 导出
+#     std::__1 符号，ldd 要求 libc++.so.1），链接时必须显式带上 libc++ 运行时。
+# 因此统一从 imported targets 和 Open3D_LIBRARIES 中剔除这些条目，再按
+# 实际存在的 libc++ 显式链接。
+#
+# 系统没装 libc++ 时（如本地 WSL），可把 libc++.so.1 / libc++abi.so.1 /
+# libunwind.so.1 及其 .so 开发符号链接放到 <Open3D 前缀>/libcxx，下面的探测
+# 会自动找到；运行时需
+#   LD_LIBRARY_PATH=<Open3D 前缀>/libcxx:<Open3D 前缀>/lib
+# 仅单测（test_loc_health / test_loc_incident）不需要 Open3D 与这些运行时。
 # ===========================================================================
 
-# --- 查找系统中的 libc++ (仅当真实存在 libc++ 时才链接) ---
-find_library(LIBCXX_LIB NAMES libc++.so libc++.so.1
-        PATHS /usr/lib/x86_64-linux-gnu /usr/lib /lib/x86_64-linux-gnu)
-find_library(LIBCXXABI_LIB NAMES libc++abi.so libc++abi.so.1
-        PATHS /usr/lib/x86_64-linux-gnu /usr/lib /lib/x86_64-linux-gnu)
+# --- 查找 libc++：系统路径 + <Open3D 前缀>/libcxx 约定目录 ---
+# Open3D_DIR = <prefix>/lib/cmake/Open3D，故 ../../../ 回到 <prefix>。
+set(_O3D_LIBCXX_HINTS
+        /usr/lib/x86_64-linux-gnu /usr/lib /lib/x86_64-linux-gnu
+        "${Open3D_DIR}/../../../libcxx")
+find_library(LIBCXX_LIB NAMES libc++.so libc++.so.1 PATHS ${_O3D_LIBCXX_HINTS})
+find_library(LIBCXXABI_LIB NAMES libc++abi.so libc++abi.so.1 PATHS ${_O3D_LIBCXX_HINTS})
 
 set(O3D_LIBCXX_LIBS "")
 if(LIBCXX_LIB AND "${LIBCXX_LIB}" MATCHES ".*libc\\+\\+\\.so")
@@ -294,6 +303,11 @@ if(BUILD_TESTING)
         ament_add_gtest(test_loc_health test/test_loc_health.cpp)
         target_include_directories(test_loc_health PRIVATE include)
         target_link_libraries(test_loc_health Eigen3::Eigen)
+
+        # 事件留证单测：手写 JSON 写入器，纯 C++ 头文件
+        ament_add_gtest(test_loc_incident test/test_incident_log.cpp)
+        target_include_directories(test_loc_incident PRIVATE include)
+        target_link_libraries(test_loc_incident Eigen3::Eigen)
 endif()
 
 ament_package()
