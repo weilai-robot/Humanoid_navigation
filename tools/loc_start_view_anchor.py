@@ -292,6 +292,9 @@ def main():
             sys.exit("--validate-known 格式应为 X,Y,YAW")
         fake = rotate_into_frame(sb, kx, ky, kyaw)
         peaks = global_search(fake, ab, args.res, args.half, args.yaw_step)
+        if not peaks:
+            sys.exit("往返自检无峰：墙带点可能全部超出 "
+                     f"±{args.half:.0f} m 栅格（检查 --half / --band-* / 地面 z）")
         top = distinct_peaks(peaks, 1)[0]
         err_xy = math.hypot(top["tx"] - kx, top["ty"] - ky)
         err_yaw = abs((top["yaw_deg"] - kyaw + 180.0) % 360.0 - 180.0)
@@ -306,6 +309,9 @@ def main():
 
     # ---- 主判定 ----
     peaks = global_search(sb, ab, args.res, args.half, args.yaw_step)
+    if not peaks:
+        sys.exit("全局搜索无峰：墙带点可能全部超出 "
+                 f"±{args.half:.0f} m 栅格（检查 --half / --band-* / 地面 z）")
     top = distinct_peaks(peaks, 6)
     print("\n全局搜索峰（重叠像元 / yaw / 平移 / 扫描覆盖率 / 锚点覆盖率）：")
     for p in top:
