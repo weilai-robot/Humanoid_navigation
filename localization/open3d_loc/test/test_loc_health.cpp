@@ -758,9 +758,90 @@ TEST(R2, ConfirmTimeoutEscalates)
     EXPECT_TRUE(h.TakeR2ConfirmFailed());
     EXPECT_FALSE(h.TakeR2ConfirmFailed()); // 只消费一次
 
-    // 仍是 DEGRADED：R2 不重入，后续由 R1/常规 ICP 处理
+    // 仍是 DEGRADED：R2 不重入，后续由常规 ICP 处理（R1 本回合被 after_r2 挡掉）
     EXPECT_EQ(s.state, State::DEGRADED);
     EXPECT_EQ(h.EvaluateR2(t + 6.2).reason, "state_not_lost");
+}
+
+// F3：R2 提交后（含确认窗超时）R1 不得再回滚——last_good 已被抬到 R2 候选，
+// 回滚是几何 no-op，只会清 accept_streak_ 并抢确认窗/OK 出口。
+TEST(R2, R1DeniedAfterR2Commit)
+{
+    HealthMonitor h;
+    h.Configure(R2Cfg());
+    const Eigen::Matrix4d odom = PoseXY(0.0, 0.0, 0.0);
+    double t = 0.0;
+    PrepareLost(h, t, odom, odom, odom);
+    ASSERT_TRUE(h.EvaluateR2(t).ok);
+    ASSERT_TRUE(h.BeginR2Attempt(false, t));
+    h.OnR2Committed(odom, odom, 2, t);
+
+    // 确认窗内：先报 r2_confirming
+    EXPECT_EQ(h.EvaluateR1(odom, 2, t + 0.1).reason, "r2_confirming");
+
+    // 窗超时结算后：仍 DEGRADED，R1 报 after_r2（不是 no_last_good / odom_stale）
+    h.Evaluate(t + 6.1);
+    ASSERT_EQ(h.Get(t + 6.1, true, 2).state, State::DEGRADED);
+    const R1Decision d = h.EvaluateR1(odom, 2, t + 6.2);
+    EXPECT_FALSE(d.ok);
+    EXPECT_EQ(d.reason, "after_r2");
+    EXPECT_EQ(h.Get(t + 6.2, true, 2).state, State::DEGRADED);
+
+    // R3 准入不被 r1_not_tried 挡死：after_r2 等价于「R1 本回合已试过」。
+    // 驱到 LOST（再连拒 4 次）后，R3 应停在台阶顺序的下一道（R2 局部预算未用尽），
+    // 而不是顶层的 r1_not_tried（不修 F3 时会停在这里）。
+    FeedStill(h, odom, t + 6.05, 13); // t+6.05..t+7.25 静止窗 + 新鲜 odom
+    h.OnAttempt(false, 0.20, 0.0, 0.0, t + 7.3);
+    h.OnAttempt(false, 0.20, 0.0, 0.0, t + 7.4);
+    h.OnAttempt(false, 0.20, 0.0, 0.0, t + 7.5);
+    h.OnAttempt(false, 0.20, 0.0, 0.0, t + 7.6); // streak 4 -> LOST
+    ASSERT_EQ(h.Get(t + 7.6, true, 2).state, State::LOST);
+    EXPECT_EQ(h.EvaluateR3(t + 7.6).reason, "r2_local_pending");
+}
+
+// F3 反例：回 OK 后开启新 episode，r2_committed_ 清除，R1 重新可用
+TEST(R2, R1AllowedAgainAfterOk)
+{
+    HealthMonitor h;
+    h.Configure(R2Cfg());
+    const Eigen::Matrix4d odom = PoseXY(0.0, 0.0, 0.0);
+    double t = 0.0;
+    PrepareLost(h, t, odom, odom, odom);
+    ASSERT_TRUE(h.EvaluateR2(t).ok);
+    ASSERT_TRUE(h.BeginR2Attempt(false, t));
+    h.OnR2Committed(odom, odom, 2, t);
+
+    // 3 连接受 -> OK（新 episode，r2_committed_ 清）
+    h.OnAttempt(true, 0.95, 0.0, 0.0, t + 0.1);
+    h.OnAttempt(true, 0.95, 0.0, 0.0, t + 0.2);
+    h.OnAttempt(true, 0.95, 0.0, 0.0, t + 0.3);
+    ASSERT_EQ(h.Get(t + 0.3, true, 2).state, State::OK);
+
+    // 再布置一次 DEGRADED（静止 odom 保持新鲜 + 两次拒收）
+    FeedStill(h, odom, t + 0.4, 13); // t+0.4 .. t+1.6
+    h.OnAttempt(false, 0.20, 0.0, 0.0, t + 1.7);
+    h.OnAttempt(false, 0.20, 0.0, 0.0, t + 1.8);
+    ASSERT_EQ(h.Get(t + 1.8, true, 2).state, State::DEGRADED);
+
+    const R1Decision d = h.EvaluateR1(odom, 2, t + 1.8);
+    EXPECT_TRUE(d.ok) << d.reason; // 不再是 after_r2
+}
+// ============================ 盲区观测（marginal_accept_frac） ============================
+// 只观测不迁移：边缘接受占比应为 accepts 中 fitness ∈ (threshold, threshold+margin] 的比例
+TEST(Observe, MarginalAcceptFraction)
+{
+    HealthMonitor h;
+    h.Configure(MakeCfg());
+    h.Arm(100.0);
+    h.OnOdom(0, 0, 0, 0, 0, 0, 100.1);
+    h.OnAttempt(true, 0.78, 0.0, 0.0, 100.2);  // 边缘（≤0.80）
+    h.OnAttempt(true, 0.95, 0.0, 0.0, 100.3);  // 明确
+    h.OnAttempt(true, 0.77, 0.0, 0.0, 100.4);  // 边缘
+    h.OnAttempt(false, 0.10, 0.0, 0.0, 100.5); // 拒收不计入分母
+    const Snapshot s = h.Get(100.5, true, 1);
+    EXPECT_EQ(s.accept_count, 3);
+    EXPECT_NEAR(s.marginal_accept_frac, 2.0 / 3.0, 1e-9);
+    EXPECT_EQ(s.state, State::OK); // 观测项不触发迁移
 }
 
 // 局部预算 2 次先用；用尽后自动升到全局 1 次；全部用尽才报 exhausted

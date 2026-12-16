@@ -148,6 +148,8 @@ struct Snapshot
     double fitness = 0.0;
     double fitness_med = 0.0;
     double accept_rate = 1.0;
+    // 边缘接受占比（只观测，不参与迁移）：accepts 中 fitness ≤ threshold + margin 的比例
+    double marginal_accept_frac = 0.0;
     int accept_count = 0;
     int reject_count = 0;
     int reject_streak = 0;
@@ -265,6 +267,7 @@ public:
         r1_tried_ = false;
         last_r1_t_ = -1e9;
         last_r1_reason_ = "not_evaluated";
+        r2_committed_ = false;
         ResetR2Locked();
         ResetR3Locked();
         samples_.clear();
@@ -297,6 +300,7 @@ public:
         r1_tried_ = false;
         last_r1_t_ = -1e9;
         last_r1_reason_ = "not_evaluated";
+        r2_committed_ = false;
         ResetR2Locked();
         ResetR3Locked();
         has_ref_ = false; // 下一次 odom 重设 travel 基准
@@ -493,6 +497,16 @@ public:
         // 候选位姿等主 ICP 判定（确认/超时升级）后再恢复常规恢复流程。
         if (r2_confirming_)
             return deny("r2_confirming");
+        // 本回合（OK 之后）已由 R2 提交过位姿：last_good 已被抬到 R2 候选，
+        // 此时 R1 回滚是几何 no-op，却会清 accept_streak_ 并重设 fitness 基准，
+        // 使「连续 3 次接受」的 OK 出口永远凑不齐（2026-12-15 活体 F3：
+        // R2 后 2.5 s 内两次多余 R1，accept_rate 0.222）。把 R1 标记为已试过，
+        // 保持 R3 准入不被 r1_not_tried 挡死。
+        if (r2_committed_)
+        {
+            r1_tried_ = true;
+            return deny("after_r2");
+        }
         if (!has_good_)
             return deny("no_last_good");
         if (!has_odom_ || now - last_odom_t_ > cfg_.r1_odom_fresh_s)
@@ -693,6 +707,8 @@ public:
         r2_confirm_failed_ = false;
         r2_stage_ = "r2_confirm";
         last_r2_reason_ = "committed";
+        // 本回合的地图锚已由 R2 给出：此后 R1 只做几何 no-op（见 EvaluateR1 after_r2）
+        r2_committed_ = true;
         EnterLocked(State::DEGRADED, "r2_commit", now);
     }
 
@@ -886,6 +902,8 @@ public:
         s.fitness = last_fitness_;
         s.fitness_med = st.median_fitness;
         s.accept_rate = st.accept_rate;
+        s.marginal_accept_frac =
+            st.accepts > 0 ? static_cast<double>(st.marginal_accepts) / static_cast<double>(st.accepts) : 0.0;
         s.accept_count = st.accepts;
         s.reject_count = st.total - st.accepts;
         s.window_samples = st.total;
@@ -977,6 +995,11 @@ private:
     {
         int total = 0;
         int accepts = 0;
+        // 边缘接受：被接受但 fitness 只在 threshold + ok_fitness_margin 以内。
+        // 只做观测（/loc_status 的 marginal_accept_frac），不参与任何状态迁移——
+        // 2026-12-15 活体盲区（170617：2.0 m 误差全程零拒收、fitness≈0.75–0.77）
+        // 需要先有可观测证据，再谈判据。
+        int marginal_accepts = 0;
         double median_fitness = 0.0;
         double accept_rate = 1.0;
         bool valid = false;
@@ -999,6 +1022,7 @@ private:
             last_rejected_ = false;
             r1_attempts_ = 0; // 新 episode 重新给 R1/R2/R3 预算
             r1_tried_ = false;
+            r2_committed_ = false; // 回到 OK：本回合结束，下次异常重新允许 R1
             ResetR2Locked();
             ResetR3Locked();
         }
@@ -1104,7 +1128,11 @@ private:
         {
             ++st.total;
             if (m.accepted)
+            {
                 ++st.accepts;
+                if (m.fitness <= cfg_.fitness_threshold + cfg_.ok_fitness_margin)
+                    ++st.marginal_accepts;
+            }
             fits.push_back(m.fitness);
         }
         if (!fits.empty())
@@ -1176,6 +1204,11 @@ private:
     bool r2_confirming_ = false;
     double r2_confirm_deadline_ = 0.0;
     bool r2_confirm_failed_ = false;
+    // 本恢复回合（OK 之后）是否已由 R2 提交过位姿。R2 提交会把 last_good 抬到
+    // 候选位姿，之后 R1 回滚只是几何 no-op，却会清 accept_streak_ 并抢确认窗
+    // （2026-12-15 活体 F3：R2 后 2.5 s 内两次多余 R1）。只在 Arm/ForceOk/回 OK
+    // 时清除——即 R2 提交的位姿一旦成为「本回合的地图锚」，本回合不再用 R1。
+    bool r2_committed_ = false;
 
     void ResetR2Locked()
     {
