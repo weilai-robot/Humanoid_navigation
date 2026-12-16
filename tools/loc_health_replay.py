@@ -12,13 +12,17 @@
   python3 tools/loc_health_replay.py --reports <dir> --calibrate    # 只打印阈值分布
   python3 tools/loc_health_replay.py --reports <dir> --trial 130551 --verbose
   python3 tools/loc_health_replay.py --reports <dir> --no-init-ok   # 复现 v4 原文 UNKNOWN 缺口
+  python3 tools/loc_health_replay.py --reports <dir> --phantom      # 额外跑幽灵检测器做对照
   python3 tools/loc_health_replay.py --reports <dir> --json /tmp/d1.json
 
 回放口径（只读；不改数据、不写产品代码）：
-  - 时钟：confidence/cmd_vel 是 wall_t，odometry 是 sim_t。两段 sim 会话（13:12
-    重启 sim 前后）各自一个常量 C，由「odom 台阶时刻 ↔ confidence 变化时刻」匹配
-    标定：C1=1796627.72、C2=1802452.74。排查档 §8.2 的 1796628.71 比实测高 1.0 s
-    （首行/发点锚定偏差），本工具用实测值；1.0 s 平移不改变任何机制结论。
+  - 时钟：confidence/cmd_vel 是 wall_t，odometry 是 sim_t。两段 12-10 sim 会话
+    （13:12 重启 sim 前后）各有一个标定常量 C1=1796627.72、C2=1802452.74，由
+    「odom 台阶时刻 ↔ confidence 变化时刻」匹配得到。其他会话（如 12-15 活体批
+    wall≈2.25e6 / sim≈8.0e3）没有常量，工具按「meta.first_motion_wall_t ↔ odom
+    首动时刻」派生偏移（会话内实测 ±0.1 s），派生值落在已知常量 ±5 s 内才沿用
+    常量，否则用派生值；`--clock` 可强制覆盖。排查档 §8.2 的 1796628.71 比实测
+    高 1.0 s（首行/发点锚定偏差）；1.0 s 平移不改变任何机制结论。
   - attempt：confidence.csv 的 fitness「值变化」行即一次 ICP 尝试（10 Hz 采样，
     尝试节拍 ~2.45 s ⇒ 0.42 次/s）。G1 target-empty 拒收不产生 fitness 变化
     （本仓 :1079 提前 return），G2 void 不产生新扫描——离线不可见，见局限。
@@ -32,13 +36,18 @@
     幽灵运动卡死（130732 仅 10% 可用），单用 cmd 会被「nav2 发令但车被门卡住」
     （125333）卡死；OR 两者都覆盖。cmd 否决保持默认关闭（125333 若开否决反而
     永远不恢复）。
+  - 幽灵检测器默认**关闭**（节点侧没有这条检测器，Δ3(b) 只是离线探针）；
+    `--phantom` 才把它接进状态机做对照。成功试次评分见上方 A2 口径。
 
 输出：逐试次状态迁移表（DEGRADED/LOST 时刻、首个拒收→DEGRADED 时延、恢复窗是否
 可用），成功试次误报计数，失败试次覆盖表，检测器阈值余量，DEGRADED/LOST 后耐心窗
 内 debounced still 的可用率（odom/cmd/either，Δ4 选型依据）；`--json` 落盘全量。
 
 局限（诚实声明，写进 Δ1 报告）：
-  - 健康逻辑全程不使用 GT；GT 只在本工具外的人工对照里出现。
+  - 健康逻辑本身不使用 GT（状态迁移只看 fitness/odom/cmd）；GT 只用于**事后评分**：
+    成功试次里「触发点邻域 GT 误差」≤ --a2-min-err（默认 0.20 m）记为 A2 误报，
+    > 0.20 m 记为真阳性（误差真实增长、触发+自愈正确），无 GT 覆盖记未知。
+    旧口径「成功试次出现任何迁移即误报」保留为 legacy 计数，两者并排打印。
   - 无姿态通道：Δ4 的「倾倒保护」（roll/pitch ≤30° 才允许恢复）无法离线验证，
     只能留作运行时旁路，需 sim 冒烟覆盖。
   - cmd_vel 只有「有令」行，无 20 Hz 零速串；整条序列缺失按未知处理（见上），
@@ -58,6 +67,10 @@ import sys
 # 两段 sim 会话的 wall→sim 常量（由 odom 台阶与 confidence 变化联合标定，见头注）
 CLOCK_SESSION1 = 1796627.72
 CLOCK_SESSION2 = 1802452.74
+# 已知常量只用于兼容旧会话：派生偏移落在常量 ±5 s 内才采用常量，否则用本次派生值。
+# 12-15 活体批（wall≈2.25e6、sim≈8.0e3）没有标定常量，旧逻辑会把 confidence
+# 减去 C2 后整体错位 4.4e5 s，状态迁移/A2 评分全部失真。
+CLOCK_KNOWN_TOL_S = 5.0
 
 CMD_V_ACTIVE = 0.05     # m/s：|vx|/|vy| 超过视为有令
 CMD_W_ACTIVE = 0.10     # rad/s：|wz| 超过视为有令
@@ -134,7 +147,8 @@ class Trial:
         # 重启 downtime ~90 s，取两者之间 1802440 为界（不是 1.8e6：会话 1 跨到
         # 180.24 万，早期误用 1.8e6 会把 12:50 之后的试次全判进会话 2）。
         session = 1 if cf[0][0] < 1802440.0 else 2
-        self.clock = clock_override or (CLOCK_SESSION1 if session == 1 else CLOCK_SESSION2)
+        self.clock, self.clock_src = self._resolve_clock(
+            cf, od_rows, ts.get('meta', {}), session, clock_override)
         self.odom = Series(od_rows)
         self.cmd = [(r[0] - self.clock, r[1], r[2], r[3]) for r in ts['cmd_vel']['rows']]
         self._active = sorted(r[0] for r in self.cmd
@@ -142,9 +156,56 @@ class Trial:
                               or abs(r[3]) > CMD_W_ACTIVE)
         self.attempts = [(cf[i][0] - self.clock, cf[i][1]) for i in range(1, len(cf))
                          if cf[i][1] != cf[i - 1][1]]
+        # 发布位姿对 GT 的误差（sim_t, err_xy_m）：只用于事后 A2 评分，不进状态机。
+        gp = ts.get('loc_gt_paired', {}).get('rows', [])
+        self.gt = [(r[0], r[5]) for r in gp]
+        self.gt_t = [r[0] for r in self.gt]
         self.threshold = threshold_fitness
         self.t_start = min(self.odom.t[0], self.attempts[0][0] if self.attempts else self.odom.t[0])
         self.t_end = max(self.odom.t[-1], self.attempts[-1][0] if self.attempts else 0.0)
+
+    # ── 时钟：wall_t - sim_t 偏移 ──
+    @staticmethod
+    def _derive_clock(cf, od_rows, meta):
+        """派生 wall→sim 偏移。首选「首动时刻」配对：meta.first_motion_wall_t 与
+        odom 相对起点位移 >1 cm 的首行，同一物理事件；12-10 两次会话内实测
+        稳定在 ±0.1 s。退化为首行配对（订阅启动延迟抖动可达 2 s，仅兜底）。"""
+        fm = meta.get('first_motion_wall_t')
+        if fm:
+            x0, y0 = od_rows[0][1], od_rows[0][2]
+            for r in od_rows:
+                if math.hypot(r[1] - x0, r[2] - y0) > 0.01:
+                    return fm - r[0]
+        return cf[0][0] - od_rows[0][0]
+
+    def _resolve_clock(self, cf, od_rows, meta, session, override):
+        """override > 已知会话常量（派生值 ±5 s 内）> 本次派生值。
+
+        已知常量保留是为了不改变 12-10 批的历史结论；落到常量之外的新会话
+        （如 12-15 活体批）必须用派生值，否则 confidence/cmd 与 odom 整体错位。
+        """
+        if override is not None:
+            return override, 'override'
+        derived = self._derive_clock(cf, od_rows, meta)
+        known = CLOCK_SESSION1 if session == 1 else CLOCK_SESSION2
+        if abs(derived - known) <= CLOCK_KNOWN_TOL_S:
+            return known, 'session%d/calibrated' % session
+        return derived, 'derived(%.3f)' % derived
+
+    # ── A2 评分：触发点邻域 GT 误差（事后，只读） ──
+    def gt_error_near(self, t, pre, post):
+        """[t-pre, t+post] 内的 GT 误差峰值；窗内无配对样本返回 None（未知）。
+
+        用峰值而非单帧：触发时刻可能比误差首次越界晚半个 ICP 周期，也可能在
+        恢复提交后误差已回落（自愈），只看一帧会把真阳性记成误报。
+        """
+        if not self.gt_t:
+            return None
+        lo = bisect.bisect_left(self.gt_t, t - pre)
+        hi = bisect.bisect_right(self.gt_t, t + post)
+        if hi <= lo:
+            return None
+        return max(e for _, e in self.gt[lo:hi])
 
     # ── 静止判据 ──
     def last_active(self, t):
@@ -220,7 +281,10 @@ class Trial:
     def replay(self, cfg):
         timed = [(t, 0, 'attempt', fit) for t, fit in self.attempts]
         phys, peak_phys = self.detect_physical(cfg)
-        phan, peak_phan = self.detect_phantom(cfg)
+        # 幽灵检测器默认不接进状态机（节点侧无此实现）；--phantom 才用于离线对照。
+        # 峰值仍照算，供阈值余量一节展示（不参与迁移）。
+        phan_all, peak_phan = self.detect_phantom(cfg)
+        phan = phan_all if cfg.phantom_enable else []
         timed += [(t, 1, 'physical', v) for t, v in phys]
         timed += [(t, 2, 'phantom', v) for t, v in phan]
         timed.sort(key=lambda e: (e[0], e[1]))
@@ -317,6 +381,10 @@ class Trial:
             else:
                 tr['since_first_reject'] = None
 
+        # A2 评分：每次迁移标注触发点邻域 GT 误差（无 GT 覆盖为 None）
+        for tr in trans:
+            tr['gt_err_max'] = self.gt_error_near(tr['t'], cfg.a2_pre, cfg.a2_post)
+
         # 恢复窗可用性（Δ4）：迁移后 patience 内首个 debounced still
         for tr in trans:
             if tr['to'] not in ('DEGRADED', 'LOST'):
@@ -404,6 +472,7 @@ def build_cfg(args):
     c.ok_margin = args.ok_margin
     c.timer_period = args.timer_period
     # Δ3
+    c.phantom_enable = args.phantom
     c.phys_window = args.phys_window
     c.phys_vmax = args.phys_vmax
     c.phys_margin = args.phys_margin
@@ -420,6 +489,10 @@ def build_cfg(args):
     c.still_cmd_quiet = args.still_cmd_quiet
     c.still_debounce = args.still_debounce
     c.patience = args.patience
+    # A2 评分（事后 GT 对照）
+    c.a2_pre = args.a2_pre
+    c.a2_post = args.a2_post
+    c.a2_min_err = args.a2_min_err
     return c
 
 
@@ -464,28 +537,75 @@ def run(args, cfg):
     # ── 汇总 ──
     succ = [x for x in rows if x[0].success]
     fail = [x for x in rows if not x[0].success]
-    fp = [x for x in succ if x[1]['trans']]
+    fp = [x for x in succ if x[1]['trans']]  # legacy 口径：成功试次出现任何迁移
     fp_det = [x for x in succ if x[1]['phys'] or x[1]['phantom']]
     cov = [x for x in fail if x[1]['trans']]
     miss = [x for x in fail if not x[1]['trans']]
+
+    # A2：按触发点邻域 GT 误差判定。自愈（误差真实增长后恢复）不该记误报；
+    # 成功但邻域误差始终 ≤ 阈值才是真误报；无 GT 覆盖记未知。
+    a2_fp, a2_tp, a2_unk = [], [], []
+    for tr, rr in succ:
+        for tv in rr['trans']:
+            if tv['to'] not in ('DEGRADED', 'LOST'):
+                continue  # 只评触发点；回 OK 是恢复出口，不是检测
+            e = tv.get('gt_err_max')
+            if e is None:
+                a2_unk.append((tr, tv))
+            elif e <= cfg.a2_min_err:
+                a2_fp.append((tr, tv))
+            else:
+                a2_tp.append((tr, tv))
+    a2_fp_tr, a2_tp_tr, a2_mixed_tr, a2_unk_tr, a2_clean_tr = [], [], [], [], []
+    for tr, rr in succ:
+        trig = [tv for tv in rr['trans'] if tv['to'] in ('DEGRADED', 'LOST')]
+        if not trig:
+            a2_clean_tr.append(tr.tag)
+            continue
+        has_fp = any(tv.get('gt_err_max') is not None and tv['gt_err_max'] <= cfg.a2_min_err
+                     for tv in trig)
+        has_tp = any(tv.get('gt_err_max') is not None and tv['gt_err_max'] > cfg.a2_min_err
+                     for tv in trig)
+        if has_fp and has_tp:
+            a2_mixed_tr.append(tr.tag)
+        elif has_fp:
+            a2_fp_tr.append(tr.tag)
+        elif has_tp:
+            a2_tp_tr.append(tr.tag)
+        else:
+            a2_unk_tr.append(tr.tag)
 
     print('=' * 78)
     print('Δ1 定位健康回放  reports=%s' % args.reports)
     print('  trials=%d (success=%d fail=%d)  init_ok=%s  threshold_fitness=%.2f'
           % (len(rows), len(succ), len(fail), cfg.init_ok, cfg.threshold_fitness))
-    cl = sorted({round(t.clock, 2) for t, _ in rows})
-    print('  clock constants: %s' % cl)
+    cl = sorted({(round(t.clock, 2), t.clock_src) for t, _ in rows})
+    print('  wall→sim clock: %s' % cl)
+    print('  phantom detector: %s' % ('ON（离线对照）' if cfg.phantom_enable
+                                      else 'OFF（节点无此实现；--phantom 对照）'))
     if warn:
         for w in warn:
             print('  [warn]', w)
     print('=' * 78)
 
-    print('\n-- A1 误报（成功试次出现任何迁移即误报） --')
-    print('  success with transitions: %d / %d' % (len(fp), len(succ)))
-    print('  success with detector triggers: %d / %d' % (len(fp_det), len(succ)))
+    print('\n-- A2 误报（成功试次；按触发点邻域 GT 误差，窗口 −%.1f/+%.1f s） --'
+          % (cfg.a2_pre, cfg.a2_post))
+    print('  legacy（任何迁移即误报）: %d / %d' % (len(fp), len(succ)))
+    print('  detector triggers (phys%s): %d / %d'
+          % ('+phantom' if cfg.phantom_enable else '', len(fp_det), len(succ)))
+    print('  transition-level: FP(≤%.2f m)=%d  TP(>%.2f m)=%d  unknown(无GT)=%d'
+          % (cfg.a2_min_err, cfg.a2_min_err, len(a2_fp), len(a2_tp), len(a2_unk)))
+    print('  trial-level:      FP=%d  TP=%d  mixed=%d  unknown=%d  clean=%d'
+          % (len(a2_fp_tr), len(a2_tp_tr), len(a2_mixed_tr), len(a2_unk_tr),
+             len(a2_clean_tr)))
+    print('  （每条：(t, to, reason, 邻域GT误差)；FP 行即 legacy 里的自愈/误报区分）')
     for tr, rr in fp:
-        print('   FP', tr.tag, [(round(x['t'], 1), x['frm'] + '->' + x['to'], x['reason'])
-                                for x in rr['trans']])
+        print('   %s %s' % (
+            'FP' if tr.tag in a2_fp_tr else ('TP' if tr.tag in a2_tp_tr else
+                                              ('MIX' if tr.tag in a2_mixed_tr else '?')),
+            tr.tag),
+            [(round(x['t'], 1), x['frm'] + '->' + x['to'], x['reason'],
+              fmt(x.get('gt_err_max'), 2)) for x in rr['trans']])
 
     print('\n-- 失败覆盖（非 success 试次是否触发） --')
     print('  triggered: %d / %d, missed: %d' % (len(cov), len(fail), len(miss)))
@@ -548,8 +668,13 @@ def run(args, cfg):
         out = dict(
             reports=args.reports, params=vars(cfg) | {'threshold_fitness': cfg.threshold_fitness},
             summary=dict(trials=len(rows), success=len(succ), fail=len(fail),
-                         fp=len(fp), fp_det=len(fp_det), covered=len(cov), missed=len(miss)),
+                         fp=len(fp), fp_det=len(fp_det), covered=len(cov), missed=len(miss),
+                         fp_legacy=len(fp), phantom_enable=cfg.phantom_enable,
+                         a2_fp=len(a2_fp), a2_tp=len(a2_tp), a2_unknown=len(a2_unk),
+                         a2_fp_trials=a2_fp_tr, a2_tp_trials=a2_tp_tr,
+                         a2_mixed_trials=a2_mixed_tr, a2_unknown_trials=a2_unk_tr),
             trials=[dict(tag=tr.tag, success=tr.success, clock=tr.clock,
+                         clock_src=tr.clock_src,
                          t_start=tr.t_start, t_end=tr.t_end, attempts=len(tr.attempts),
                          transitions=rr['trans'], phys=rr['phys'], phantom=rr['phantom'],
                          peak_phys=rr['peak_phys'], peak_phantom=rr['peak_phantom'])
@@ -624,6 +749,8 @@ def main():
     ap.add_argument('--phys-margin', type=float, default=0.10)
     ap.add_argument('--phantom-window', type=float, default=1.0)
     ap.add_argument('--phantom-disp', type=float, default=0.20)
+    ap.add_argument('--phantom', action='store_true',
+                    help='把幽灵检测器接进状态机（离线对照；节点侧没有这条检测器，默认关）')
     ap.add_argument('--cmd-quiet', type=float, default=2.5)
     ap.add_argument('--detector-gap', type=float, default=2.0)
     # Δ4
@@ -635,6 +762,11 @@ def main():
     ap.add_argument('--still-cmd-quiet', type=float, default=2.5)
     ap.add_argument('--still-debounce', type=float, default=1.0)
     ap.add_argument('--patience', type=float, default=30.0)
+    # A2 评分（成功试次触发点邻域 GT 误差；只做事后判定，不影响回放）
+    ap.add_argument('--a2-pre', type=float, default=1.0)
+    ap.add_argument('--a2-post', type=float, default=2.0)
+    ap.add_argument('--a2-min-err', type=float, default=0.20,
+                    help='邻域 GT 误差 ≤ 此值记为误报（m），> 此值记为真阳性')
     args = ap.parse_args()
     cfg = build_cfg(args)
     sys.exit(calibrate(args, cfg) if args.calibrate else run(args, cfg))
