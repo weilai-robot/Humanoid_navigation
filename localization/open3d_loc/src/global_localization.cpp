@@ -1591,14 +1591,17 @@ void GloabalLocalization::CallbackInitialPose(const geometry_msgs::msg::PoseWith
 
     const uint64_t old_version = pose_version_.load();
     Eigen::Matrix4d old_map_T_odom;
+    Eigen::Matrix4d old_map_T_base;
     {
+        // 留证用的旧 map_T_base 也必须与 R2 提交（CommitRecoveryPose）互斥后再读，
+        // 否则并发提交时 Eigen 矩阵可能读到半写状态，留证字段被撕裂。
         std::lock_guard<std::mutex> lk(lock_mat_odom2map_);
         old_map_T_odom = mat_odom2map_;
+        old_map_T_base = mat_baselink2map_;
         mat_odom2map_ = mat_odom2map_new;
         mat_odom2map_kalman_ = mat_odom2map_new;
+        mat_baselink2map_ = mat_initialpose_;
     }
-    const Eigen::Matrix4d old_map_T_base = mat_baselink2map_;
-    mat_baselink2map_ = mat_initialpose_;
     last_loc_ = Eigen::Vector3d(0, 0, -5000); // 强制下一轮重裁 submap
 
     /// 人工重定位 = 已知真值：位姿版本 +1，健康态回到 OK（此前为 DEGRADED/LOST 时同样解除）
