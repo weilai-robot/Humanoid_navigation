@@ -26,6 +26,10 @@
 #     （GT 优先，无 GT 用 /Odometry；家族① lunge=停后无令前冲 1.79m/s；
 #     老 record 配置缺 /tf//Odometry 时主时间线退化为 GT）
 #   tf_*_age_ms — TF 时戳滞后（bag 收到时刻−header 时戳；时钟域不一致标 suspect）
+#   execution_quality — EQ-1..EQ-10（2026-12-18，规范 v0.5）：
+#     cmd_vel(原始意图) vs cmd_vel_limiter(实际下发) 双录统一选择 +
+#     转弯半径/曲率跟踪/直线偏移/速度跟踪/停稳残余/振荡/方向一致性；
+#     GT/IMU/事件帧输入，窗口明细 --exec-windows 输出
 #   金标准回归（2026-11-30，34 包全分得开，零调参）：
 #     21 到达 worm_ratio 0.93–1.07 silent_n=0；3 no-start worm 17–19 + 全程零令；
 #     4 摔倒 z_drop 0.54 tilt 99–107°（fall_v3/4/5 + crash1，急/慢熔断都中）；
@@ -37,11 +41,13 @@
 #       [--exec-ratio 0.3] [--stall-min-dur 1.5]
 #       [--silent-min-dur 1.0] [--z-drop 0.15] [--tilt-deg 25]
 #       [--surge-min-v 0.5] [--surge-window 1.5]
-#       [--csv out.csv] [--json out.json] [--dump-timeline out_dir]
+#       [--csv out.csv] [--json out.json] [--exec-windows out.csv]
+#       [--dump-timeline out_dir]
 #   BAG = .db3 文件，或 rosbag2 目录（含 .db3，支持多分片）
 #   --dump-timeline 接目录名，每个 bag 写 <bag名>_timeline.csv 进去
 # ============================================================
 import argparse
+import csv
 import glob
 import json
 import math
@@ -49,6 +55,14 @@ import os
 import sqlite3
 import struct
 import sys
+
+_HERE = os.path.dirname(os.path.abspath(__file__))
+if _HERE not in sys.path:
+    sys.path.insert(0, _HERE)
+try:
+    import exec_quality  # EQ-1..EQ-10 执行质量（numpy 依赖，纯离线）
+except Exception:  # 缺 numpy 等：只影响 execution_quality 块，其余指标照旧
+    exec_quality = None
 
 
 class CDR:
@@ -185,6 +199,11 @@ def dec_std(data, typ):
             return bool(c.d[c.pos])
         if "Int32" in typ or "UInt32" in typ:
             return c.u32()
+        if "Float64" in typ:
+            return c.f64()
+        if "Float32" in typ:
+            c._align(4)
+            return struct.unpack_from("<f", c.d, c.pos)[0]
         if "String" in typ:
             return c.s()
         return None  # Empty 等：只有事件时刻有意义
@@ -211,10 +230,30 @@ def dec_gt(data):
         return None
 
 
+def dec_imu(data):
+    """sensor_msgs/Imu → (wx, wy, wz, roll_deg, pitch_deg) 或 None。
+    header(8B+str) / orientation 4×f64 / cov 9×f64 / ang_vel 3×f64；
+    协方差块只用 skip，不参与指标。"""
+    try:
+        c = CDR(data)
+        c.u32(); c.u32()   # header stamp（sec, nanosec）
+        c.s()              # frame_id
+        qx, qy, qz, qw = c.f64(), c.f64(), c.f64(), c.f64()
+        c.skip_doubles(9)  # orientation_covariance
+        wx, wy, wz = c.f64(), c.f64(), c.f64()
+        roll = math.atan2(2.0 * (qw * qx + qy * qz),
+                          1.0 - 2.0 * (qx * qx + qy * qy))
+        pitch = math.asin(max(-1.0, min(1.0, 2.0 * (qw * qy - qz * qx))))
+        return (wx, wy, wz, math.degrees(roll), math.degrees(pitch))
+    except Exception:
+        return None
+
+
 # ---------------- bag 读取 ----------------
 
 WANTED = ("/tf", "/tf_static", "/cmd_vel", "/cmd_vel_limiter", "/plan",
-          "/navigate_to_pose/_action/status", "/stand_mode", "/walk_mode")
+          "/navigate_to_pose/_action/status", "/stand_mode", "/walk_mode",
+          "/imu/data", "/livox/imu")
 
 
 def is_wanted(name, typ):
@@ -331,6 +370,21 @@ def build_gt_timeline(msgs):
         if typ.endswith("msg/Odometry") or typ.endswith("/Odometry"):
             return [(t, p[1], p[2], p[4], p[3], p[5], p[6]) for t, p in
                     ((t, dec_odom(b)) for t, b in sub)], name
+    return [], None
+
+
+def build_imu_timeline(msgs):
+    """IMU 时间线：/imu/data 优先，退 /livox/imu。
+    条目 (t, wx, wy, wz, roll_deg, pitch_deg)。真机 tilt 门控靠它（无 GT）。"""
+    for name in ("/imu/data", "/livox/imu"):
+        if name in msgs and msgs[name][1]:
+            out = []
+            for t, b in msgs[name][1]:
+                v = dec_imu(b)
+                if v:
+                    out.append((t,) + v)
+            if out:
+                return out, name
     return [], None
 
 
@@ -602,6 +656,68 @@ def tf_lag(msgs, r):
                 f"TF {tag} 时戳滞后异常（p50={p50:.0f}ms）——时钟域不一致（sim time？），仅旁证")
 
 
+# ---------------- 执行质量（EQ-1..EQ-10，纯增量） ----------------
+
+def _abs_times(msgs, name):
+    """话题消息绝对时间（mode 事件只取时刻：载荷值语义不可靠）。"""
+    arr = msgs.get(name, (None, []))[1]
+    return [t for t, _b in arr]
+
+
+def execution_quality(msgs, r, tl, frame, tl_gt, tl_odom, args):
+    """把双录命令流 + 位姿/IMU/事件交给 exec_quality，结果挂 r['execution_quality']。
+    位姿源：GT → gt（仿真），否则 odom（真机），再否则 map；窗口明细进 r['_eq_windows']。"""
+    if exec_quality is None:
+        r["notes"].append("exec_quality 未加载（缺 numpy？），执行质量指标跳过")
+        return
+    try:
+        if tl_gt:
+            pose_tl = [(e[0], e[1], e[2], e[3]) for e in tl_gt]
+            pose_source = "gt"
+            tilt_tl = [(e[0], e[5], e[6]) for e in tl_gt]
+            z_tl = [(e[0], e[4]) for e in tl_gt]
+        elif tl_odom:
+            pose_tl, pose_source, tilt_tl, z_tl = tl_odom, "odom", None, None
+        else:
+            pose_tl, pose_source, tilt_tl, z_tl = tl, "map", None, None
+
+        imu_tl, imu_name = build_imu_timeline(msgs)
+        if imu_name:
+            r["imu_topic"] = imu_name
+        if tilt_tl is None and imu_tl:
+            tilt_tl = [(e[0], e[4], e[5]) for e in imu_tl]
+
+        def frames(name):
+            """None=未录制；[]=录制但 0 帧（exec_quality 用这个区分死/缺）。"""
+            if name not in msgs:
+                return None
+            stamped = "TwistStamped" in msgs[name][0]
+            return [(t, *dec_twist(b, stamped)) for t, b in msgs[name][1]]
+
+        goal_xy = (args.goal[0], args.goal[1]) if getattr(args, "goal", None) else None
+        x = exec_quality.analyze_execution_quality(
+            raw_frames=frames("/cmd_vel"),
+            lim_frames=frames("/cmd_vel_limiter"),
+            pose_tl=pose_tl, pose_source=pose_source,
+            map_pose_tl=tl if frame == "map" else None,
+            imu_frames=imu_tl or None,
+            tilt_tl=tilt_tl, z_tl=z_tl,
+            stand_times=_abs_times(msgs, "/stand_mode"),
+            walk_times=_abs_times(msgs, "/walk_mode"),
+            goal_xy=goal_xy,
+        )
+        win = x.pop("_windows", [])
+        for n in x.pop("_notes", []):
+            r["notes"].append("EQ: " + n)
+        r["execution_quality"] = x
+        base = os.path.basename(r["bag"].rstrip("/"))
+        for row in win:
+            row["bag"] = base
+            r.setdefault("_eq_windows", []).append(row)
+    except Exception as e:  # 怪 bag 不拖垮既有指标
+        r["notes"].append(f"执行质量指标异常，已跳过：{type(e).__name__}: {e}")
+
+
 # ---------------- 主分析 ----------------
 
 def analyze(bag, args):
@@ -667,26 +783,88 @@ def analyze(bag, args):
         if pl > 0.1:
             r["path_ratio"] = round(plen / pl, 2)
 
-    # cmd_vel 统计（双录时取消息多者：limiter 空挂而 cmd 活时别选错；平手留 limiter）
-    cv, cv_name, cv_stamped = None, None, False
-    cands = [n for n in ("/cmd_vel_limiter", "/cmd_vel")
-             if n in msgs and msgs[n][1]]
-    if cands:
-        cv_name = max(cands, key=lambda n: (len(msgs[n][1]), n == "/cmd_vel_limiter"))
-        cv_stamped = "TwistStamped" in msgs[cv_name][0]
-        cv = [dec_twist(b, cv_stamped) for _, b in msgs[cv_name][1]]
-        r["cmd_vel_topic"] = cv_name
-    if cv:
-        wz = [abs(w) for _, _, w in cv]
-        r["cmd_n"] = len(cv)
-        r["v_max_cmd"] = round(max(math.hypot(vx, vy) for vx, vy, _ in cv), 3)
+    # 统一命令源选择（规范 §1.1）：EQ 块 / v2 指纹 / stall / silent 共用一条主时间轴，
+    # 禁止各块各取一条流。旧口径"消息多者、平手 limiter"只做差异留证，不参与计算。
+    def _cmd_frames(name):
+        """None=话题未录制；[]=录制但 0 帧；否则 [(t,vx,vy,wz)]。"""
+        if name not in msgs:
+            return None
+        typ, arr = msgs[name]
+        stamped = "TwistStamped" in typ
+        return [(t, *dec_twist(b, stamped)) for t, b in arr]
+
+    raw_frames = _cmd_frames("/cmd_vel")
+    lim_frames = _cmd_frames("/cmd_vel_limiter")
+    cmd_topic_seen = raw_frames is not None or lim_frames is not None
+    sel = (exec_quality.select_cmd_frames(raw_frames, lim_frames, t0)
+           if exec_quality is not None else None)
+    source = None
+    applied, intent = [], []
+    if sel is not None:
+        source = sel["source"]
+        r["cmd_selection_version"] = 1
+        r["cmd_source"] = source            # 与 execution_quality.meta 同源同口径
+        applied = sel["frames"] if source in ("limiter", "raw_fallback") else []
+        intent = sel["frames"] if source == "limiter_died" else []
+        chosen = {"limiter": "/cmd_vel_limiter", "raw_fallback": "/cmd_vel",
+                  "limiter_died": "/cmd_vel", "not_available": None}[source]
+        if chosen:
+            r["cmd_vel_topic"] = chosen
+        # 旧口径差异留证：切换前后的指纹不可直接跨版本比较
+        legacy_cands = [n for n in ("/cmd_vel_limiter", "/cmd_vel")
+                        if msgs.get(n, (None, []))[1]]
+        legacy = (max(legacy_cands, key=lambda n: (len(msgs[n][1]),
+                                                   n == "/cmd_vel_limiter"))
+                  if legacy_cands else None)
+        if legacy and chosen and legacy != chosen:
+            r["cmd_selection_legacy"] = legacy
+            r["notes"].append("命令源切换：legacy=%s → unified=%s（cmd_source=%s，"
+                              "cmd_selection_version=1，前后指纹不可直接比较）"
+                              % (legacy, chosen, source))
+        if source == "raw_fallback":
+            r["cmd_applied_proxy"] = True
+            r["notes"].append("包内无 /cmd_vel_limiter，命令-响应用 /cmd_vel 代理"
+                              "（cmd_applied_proxy，勿与有 limiter 的试次混算）")
+        elif source == "limiter_died":
+            r["notes"].append("limiter 录制但不过密度/覆盖门（cmd_source=limiter_died）——"
+                              "下发通道断，本次判 INFRA_FAIL；响应类指标不计算，"
+                              "不拿 raw 冒充 applied")
+        elif source == "not_available":
+            r["notes"].append("命令流过不了密度/覆盖门（cmd_source=not_available），"
+                              "命令统计与 v2 指纹未计算")
+            # 但「全程无有效命令」对任何一条流都成立（并集里也没有 |cmd|>V2_EPS 帧），
+            # 保留 no-start 签名，别把 no-start 试次静默成「没数据」；
+            # 有稀疏有效帧时只记 note，不做零填充。
+            union = (raw_frames or []) + (lim_frames or [])
+            if cmd_topic_seen and not any(
+                    max(abs(vx), abs(vy), abs(w)) > V2_EPS
+                    for _, vx, vy, w in union):
+                r["active_span_s"] = 0.0
+                r["zero_cmd_whole"] = True
+                r["notes"].append("全程无有效命令（active_span_s=0）——"
+                                  "no-start/零令形态（命令流不过密度门，仅留零令签名）")
+    else:
+        # 兜底：exec_quality 不可用（缺 numpy）时保持旧口径，避免整块指标凭空消失
+        legacy_cands = [n for n in ("/cmd_vel_limiter", "/cmd_vel")
+                        if msgs.get(n, (None, []))[1]]
+        if legacy_cands:
+            name = max(legacy_cands, key=lambda n: (len(msgs[n][1]),
+                                                    n == "/cmd_vel_limiter"))
+            applied = _cmd_frames(name)
+            r["cmd_vel_topic"] = name
+
+    if applied:
+        wz = [abs(w) for _, _, _, w in applied]
+        r["cmd_n"] = len(applied)
+        r["v_max_cmd"] = round(max(math.hypot(vx, vy)
+                                   for _, vx, vy, _ in applied), 3)
         r["wz_max_cmd"] = round(max(wz), 3)
         r["wz_sat_frac"] = round(sum(w > args.wz_sat for w in wz) / len(wz), 3)
 
-    # v1：命令-响应对照 + 停走窗口（时间线可用时）
+    # v1：命令-响应对照 + 停走窗口（只吃 applied；limiter_died 时意外死亡不冒充指令）
     cv_seq, vel_seq = [], []
-    if cv and cv_name:
-        cv_seq = [(t, *dec_twist(b, cv_stamped)) for t, b in msgs[cv_name][1]]
+    if applied:
+        cv_seq = applied
         vel_seq = timeline_vel(tl, s_tl)
         if len(vel_seq) >= 20:
             cmd_exec_analysis(cv_seq, vel_seq, r)
@@ -695,8 +873,13 @@ def analyze(bag, args):
             r["notes"].append("时间线太短，命令-响应对照跳过")
 
     # v2 指纹（T2）：零令窗 / 双源蠕漂 / 摔倒签名 / TF 滞后，无条件吃（零令包也出指纹）
-    cmd_topic_seen = any(n in msgs for n in ("/cmd_vel", "/cmd_vel_limiter"))
-    cmd_silence(cv_seq, t0, tl[-1][0], r, args, cmd_topic_seen)
+    if source == "limiter_died":
+        # 下发通道断时 applied 为空；零令窗改按 raw 意图算（意图指纹），并标明基准
+        cmd_silence(intent, t0, tl[-1][0], r, args, cmd_topic_seen)
+        r["silent_basis"] = "raw(intent)"
+    elif source in (None, "limiter", "raw_fallback"):
+        cmd_silence(applied, t0, tl[-1][0], r, args, cmd_topic_seen)
+    # not_available：命令流不可用，零令窗不计算（上面已记 note，不写零填充）
     tl_odom, _odom_tag = build_odom_timeline(msgs)
     tl_gt, gt_name = build_gt_timeline(msgs)
     if gt_name:
@@ -718,6 +901,9 @@ def analyze(bag, args):
                 v = dec_std(b, msgs[name][0])
                 ev.append((round(t - t0, 1), v if v is not None else ""))
             r[name.strip("/").replace("/", "_") + "_events"] = ev[:10]
+
+    # EQ-1..EQ-10（纯增量：异常只记 note，不动上面任何既有指标）
+    execution_quality(msgs, r, tl, frame, tl_gt, tl_odom, args)
 
     return r
 
@@ -748,6 +934,8 @@ def main():
                     help="路径低通时间窗（秒，步频侧摆滤除）；0=关闭")
     ap.add_argument("--csv")
     ap.add_argument("--json")
+    ap.add_argument("--exec-windows", metavar="CSV",
+                    help="执行质量窗口明细（每窗口一行，含 bag 列）")
     ap.add_argument("--dump-timeline")
     args = ap.parse_args()
     results = [analyze(b, args) for b in args.bags]
@@ -766,17 +954,35 @@ def main():
         print("=" * 60)
         print(r["bag"], f"[{r['frame']}]")
         for k, v in r.items():
-            if k not in ("bag", "frame", "notes") and not k.startswith("_"):
-                print(f"  {k:18} {v}")
+            if k in ("bag", "frame", "notes") or k.startswith("_"):
+                continue
+            if k == "execution_quality":
+                m = v.get("meta", {})
+                cov = {kk: vv for kk, vv in m.get("coverage", {}).items() if vv}
+                print(f"  {k:18} source={m.get('cmd_source')} "
+                      f"pose={m.get('pose_source')} wins={m.get('n_windows')} "
+                      f"cov={cov} flags={v.get('flags')}")
+                continue
+            print(f"  {k:18} {v}")
         for n in r.get("notes", []):
             print(f"  ! {n}")
+    if args.exec_windows:
+        rows = [row for r in results for row in r.get("_eq_windows", [])]
+        cols = ["bag"] + sorted({k for row in rows for k in row if k != "bag"})
+        with open(args.exec_windows, "w", newline="") as f:
+            w = csv.writer(f)
+            w.writerow(cols)
+            for row in rows:
+                w.writerow([row.get(k, "") for k in cols])
+        print(f"\n执行质量窗口已写: {args.exec_windows}（{len(rows)} 行）")
     if args.csv or args.json:
         keys = sorted({k for r in results for k in r if not k.startswith("_")})
         if args.csv:
-            with open(args.csv, "w") as f:
-                f.write(",".join(keys) + "\n")
+            with open(args.csv, "w", newline="") as f:
+                w = csv.writer(f)
+                w.writerow(keys)
                 for r in results:
-                    f.write(",".join(str(r.get(k, "")) for k in keys) + "\n")
+                    w.writerow([r.get(k, "") for k in keys])
         if args.json:
             with open(args.json, "w") as f:
                 json.dump(results, f, ensure_ascii=False, indent=1, default=str)
