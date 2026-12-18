@@ -617,7 +617,127 @@ TEST(R1, BudgetResetsOnOk)
     EXPECT_TRUE(h.EvaluateR1(odom, 2, 104.4).ok);
 }
 
-// ============================ R2（有界重定位） ============================
+// ============================ Δ4：still_cmd 支路 ============================
+// 幽灵速度场景：odom 报 0.4 m/s（1.0 s 路程 0.4 m），但 /cmd_vel 持续零指令。
+// A2 的 0.6 s / 0.40 m 窗内净位移 0.24 m，不触发 DEGRADED，只让 still_odom 不成立。
+
+namespace
+{
+// 10 Hz 喂幽灵 odom（0.04 m/步 = 0.4 m/s），可选同时喂零指令
+void FeedGhost(HealthMonitor &h, double t, double &x, int n, bool cmd_quiet,
+               double ghost_mps = 0.4)
+{
+    for (int i = 0; i < n; ++i)
+    {
+        h.OnOdom(x, 0.0, 0.0, x, 0.0, 0.0, t);
+        if (cmd_quiet)
+            h.OnCmd(0.0, 0.0, t);
+        x += ghost_mps * 0.1;
+        t += 0.1;
+    }
+}
+} // namespace
+
+TEST(StillCmd, QuietUnlocksDespiteGhostOdom)
+{
+    HealthMonitor h;
+    h.Configure(MakeCfg());
+    h.Arm(100.0);
+    double x = 0.0;
+    FeedGhost(h, 100.1, x, 27, true); // 100.1 .. 102.7
+
+    Snapshot s = h.Get(102.7, true, 1);
+    EXPECT_EQ(s.state, State::OK); // 0.6 s 净位移 0.24 m < 0.40 m，不退化
+    EXPECT_FALSE(s.still_odom);
+    EXPECT_TRUE(s.still_cmd);
+    EXPECT_TRUE(s.still);
+    EXPECT_NEAR(s.cmd_quiet_s, 2.6, 0.11);
+}
+
+TEST(StillCmd, RecentNonzeroBlocks)
+{
+    HealthMonitor h;
+    h.Configure(MakeCfg());
+    h.Arm(100.0);
+    double x = 0.0;
+    FeedGhost(h, 100.1, x, 27, true); // 到 102.7，已静默 > 2.5 s
+    ASSERT_TRUE(h.Get(102.7, true, 1).still_cmd);
+
+    double t = 102.8;
+    h.OnCmd(0.20, 0.0, t); // 重新下发速度 → 静默计时清零
+    FeedGhost(h, t + 0.1, x, 5, true); // 到 103.3
+    Snapshot s = h.Get(103.3, true, 1);
+    EXPECT_FALSE(s.still_cmd);
+    EXPECT_FALSE(s.still);
+    EXPECT_LT(s.cmd_quiet_s, 0.6);
+
+    // 再次静默满 2.5 s 后恢复
+    FeedGhost(h, 103.4, x, 26, true); // 到 105.9
+    EXPECT_TRUE(h.Get(105.9, true, 1).still_cmd);
+}
+
+TEST(StillCmd, NoCmdNeverUnlocks)
+{
+    HealthMonitor h;
+    h.Configure(MakeCfg());
+    h.Arm(100.0);
+    double x = 0.0;
+    FeedGhost(h, 100.1, x, 40, false); // 从不收到 /cmd_vel
+
+    Snapshot s = h.Get(104.0, true, 1);
+    EXPECT_FALSE(s.still_odom);
+    EXPECT_FALSE(s.still_cmd); // 话题未接线时该支路不生效
+    EXPECT_FALSE(s.still);
+    EXPECT_LT(s.cmd_quiet_s, 0.0);
+}
+
+TEST(StillCmd, FirstZeroStartsHold)
+{
+    HealthMonitor h;
+    h.Configure(MakeCfg());
+    h.Arm(100.0);
+    double x = 0.0;
+    h.OnOdom(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 100.1);
+    h.OnCmd(0.0, 0.0, 102.0); // 首条消息（零速）才开始计时
+
+    h.OnOdom(x, 0.0, 0.0, x, 0.0, 0.0, 103.0);
+    EXPECT_FALSE(h.Get(103.0, true, 1).still_cmd); // 静默 1.0 s < 2.5 s
+
+    h.OnOdom(x, 0.0, 0.0, x, 0.0, 0.0, 104.5);
+    EXPECT_TRUE(h.Get(104.5, true, 1).still_cmd); // 静默 2.5 s
+}
+
+TEST(StillCmd, OdomStaleBlocks)
+{
+    HealthMonitor h;
+    h.Configure(MakeCfg());
+    h.Arm(100.0);
+    h.OnOdom(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 100.1);
+    h.OnCmd(0.0, 0.0, 100.1);
+
+    // 指令静默已远超 2.5 s，但 odom 已 2.9 s 不新鲜 → 不允许锁死静止
+    Snapshot s = h.Get(103.0, true, 1);
+    EXPECT_FALSE(s.still_cmd);
+    EXPECT_FALSE(s.still);
+    EXPECT_GT(s.cmd_quiet_s, 2.5);
+}
+
+TEST(StillCmd, CfgDisableKillsBranch)
+{
+    HealthMonitor h;
+    Config c = MakeCfg();
+    c.static_cmd_enable = false;
+    h.Configure(c);
+    h.Arm(100.0);
+    double x = 0.0;
+    FeedGhost(h, 100.1, x, 40, true);
+
+    Snapshot s = h.Get(104.0, true, 1);
+    EXPECT_FALSE(s.still_cmd);
+    EXPECT_FALSE(s.still);
+}
+
+// ============================ R2（整窗重定位） ============================
 
 namespace
 {
@@ -673,8 +793,8 @@ TEST(R2, DisabledBlocks)
     EXPECT_FALSE(h.Get(t, true, 1).r2_enabled);
 }
 
-// 运动中不启动重定位：静止窗不成立 -> not_still
-TEST(R2, MovingBlocks)
+// LOST 后不再要求静止：移动中也可开窗（R2 是整窗背靠背重抽，不依赖静止窗）
+TEST(R2, MovingAdmits)
 {
     HealthMonitor h;
     h.Configure(R2Cfg());
@@ -684,11 +804,60 @@ TEST(R2, MovingBlocks)
     for (int i = 1; i <= 13; ++i)
         h.OnOdom(0.02 * i, 0.0, 0.0, 0.02 * i, 0.0, 0.0, 101.6 + 0.1 * i);
     const R2Decision d = h.EvaluateR2(102.9);
-    EXPECT_FALSE(d.ok);
-    EXPECT_EQ(d.reason, "not_still");
+    EXPECT_TRUE(d.ok) << d.reason;
+    EXPECT_EQ(d.reason, "ok");
 }
 
-// 提交闭环：开始尝试 -> 扣预算置阶段 -> 提交进确认窗 -> 接受一次即确认
+// 每 LOST 回合只开一个窗口：未到点幂等续用、到点即止（不重开、不按次数预算）
+TEST(R2, WindowOnceIdempotentThenUsed)
+{
+    HealthMonitor h;
+    h.Configure(R2Cfg());
+    const Eigen::Matrix4d odom = PoseXY(0.0, 0.0, 0.0);
+    double t = 0.0;
+    PrepareLost(h, t, odom, odom, odom);
+    FeedStill(h, odom, t + 0.1, 152); // 窗口期 odom 保持新鲜，喂到 t + 15.2
+
+    const R2Decision d = h.EvaluateR2(t);
+    ASSERT_TRUE(d.ok) << d.reason;
+    EXPECT_EQ(d.reason, "ok");
+
+    const double deadline = h.BeginR2Window(t);
+    EXPECT_NEAR(deadline, t + 15.0, 1e-9);
+    Snapshot s = h.Get(t + 2.0, true, 2);
+    EXPECT_TRUE(s.r2_window_open);
+    EXPECT_NEAR(s.r2_window_remaining_s, 13.0, 1e-9);
+    EXPECT_EQ(s.recovery_stage, "r2_window");
+    EXPECT_EQ(s.r2_draws, 0);
+    EXPECT_EQ(s.r2_block_reason, "running");
+
+    // 幂等：窗口未到点时返回同一截止时刻，判决为 window_continue
+    EXPECT_NEAR(h.BeginR2Window(t + 5.0), t + 15.0, 1e-9);
+    const R2Decision c = h.EvaluateR2(t + 5.0);
+    EXPECT_TRUE(c.ok) << c.reason;
+    EXPECT_EQ(c.reason, "window_continue");
+
+    // 窗内抽取：计次 + 置阶段；单次失败只清阶段，不关窗
+    ASSERT_TRUE(h.BeginR2Draw(true, t + 6.0));
+    s = h.Get(t + 6.0, true, 2);
+    EXPECT_EQ(s.recovery_stage, "r2_global");
+    EXPECT_EQ(s.r2_draws, 1);
+    h.OnR2AttemptFailed("fpfh_below_threshold");
+    s = h.Get(t + 6.1, true, 2);
+    EXPECT_EQ(s.recovery_stage, "r2_window");
+    EXPECT_EQ(s.r2_block_reason, "fpfh_below_threshold");
+    EXPECT_TRUE(s.r2_window_open);
+    EXPECT_EQ(h.R2DrawCount(), 1);
+
+    // 到点：本回合窗口已用，不可再开；交接 R3
+    EXPECT_LT(h.BeginR2Window(t + 15.1), 0.0);
+    EXPECT_EQ(h.EvaluateR2(t + 15.1).reason, "window_used");
+    s = h.Get(t + 15.1, true, 2);
+    EXPECT_TRUE(s.r2_window_open); // 本回合开过（不再重开）
+    EXPECT_LT(s.r2_window_remaining_s, 0.0); // 已到点
+}
+
+// 提交闭环：开窗 -> 窗内抽取 -> 提交进确认窗 -> 接受一次即确认
 TEST(R2, CommitConfirmFlow)
 {
     HealthMonitor h;
@@ -700,14 +869,13 @@ TEST(R2, CommitConfirmFlow)
 
     const R2Decision d = h.EvaluateR2(t);
     ASSERT_TRUE(d.ok) << d.reason;
-    EXPECT_FALSE(d.global);
     EXPECT_EQ(d.reason, "ok");
+    ASSERT_GT(h.BeginR2Window(t), 0.0);
+    ASSERT_TRUE(h.BeginR2Draw(false, t));
 
-    ASSERT_TRUE(h.BeginR2Attempt(false, t));
     Snapshot s = h.Get(t, true, 2);
     EXPECT_EQ(s.recovery_stage, "r2_local");
-    EXPECT_EQ(s.r2_local_attempts, 1);
-    EXPECT_EQ(s.r2_global_attempts, 0);
+    EXPECT_EQ(s.r2_draws, 1);
     EXPECT_EQ(s.r2_block_reason, "running");
     EXPECT_LT(s.r2_confirm_remaining_s, 0.0); // 未提交前无确认窗
 
@@ -742,7 +910,8 @@ TEST(R2, ConfirmTimeoutEscalates)
     double t = 0.0;
     PrepareLost(h, t, odom, odom, odom);
     ASSERT_TRUE(h.EvaluateR2(t).ok);
-    ASSERT_TRUE(h.BeginR2Attempt(false, t));
+    ASSERT_GT(h.BeginR2Window(t), 0.0);
+    ASSERT_TRUE(h.BeginR2Draw(false, t));
     h.OnR2Committed(odom, odom, 2, t);
 
     EXPECT_FALSE(h.TakeR2ConfirmFailed()); // 窗未到
@@ -773,7 +942,8 @@ TEST(R2, R1DeniedAfterR2Commit)
     double t = 0.0;
     PrepareLost(h, t, odom, odom, odom);
     ASSERT_TRUE(h.EvaluateR2(t).ok);
-    ASSERT_TRUE(h.BeginR2Attempt(false, t));
+    ASSERT_GT(h.BeginR2Window(t), 0.0);
+    ASSERT_TRUE(h.BeginR2Draw(false, t));
     h.OnR2Committed(odom, odom, 2, t);
 
     // 确认窗内：先报 r2_confirming
@@ -788,15 +958,15 @@ TEST(R2, R1DeniedAfterR2Commit)
     EXPECT_EQ(h.Get(t + 6.2, true, 2).state, State::DEGRADED);
 
     // R3 准入不被 r1_not_tried 挡死：after_r2 等价于「R1 本回合已试过」。
-    // 驱到 LOST（再连拒 4 次）后，R3 应停在台阶顺序的下一道（R2 局部预算未用尽），
-    // 而不是顶层的 r1_not_tried（不修 F3 时会停在这里）。
+    // 驱到 LOST（再连拒 4 次）后，R3 应停在台阶顺序的下一道（本回合 R2 窗口
+    // 还没到点），而不是顶层的 r1_not_tried（不修 F3 时会停在这里）。
     FeedStill(h, odom, t + 6.05, 13); // t+6.05..t+7.25 静止窗 + 新鲜 odom
     h.OnAttempt(false, 0.20, 0.0, 0.0, t + 7.3);
     h.OnAttempt(false, 0.20, 0.0, 0.0, t + 7.4);
     h.OnAttempt(false, 0.20, 0.0, 0.0, t + 7.5);
     h.OnAttempt(false, 0.20, 0.0, 0.0, t + 7.6); // streak 4 -> LOST
     ASSERT_EQ(h.Get(t + 7.6, true, 2).state, State::LOST);
-    EXPECT_EQ(h.EvaluateR3(t + 7.6).reason, "r2_local_pending");
+    EXPECT_EQ(h.EvaluateR3(t + 7.6).reason, "r2_window_pending");
 }
 
 // F3 反例：回 OK 后开启新 episode，r2_committed_ 清除，R1 重新可用
@@ -808,7 +978,8 @@ TEST(R2, R1AllowedAgainAfterOk)
     double t = 0.0;
     PrepareLost(h, t, odom, odom, odom);
     ASSERT_TRUE(h.EvaluateR2(t).ok);
-    ASSERT_TRUE(h.BeginR2Attempt(false, t));
+    ASSERT_GT(h.BeginR2Window(t), 0.0);
+    ASSERT_TRUE(h.BeginR2Draw(false, t));
     h.OnR2Committed(odom, odom, 2, t);
 
     // 3 连接受 -> OK（新 episode，r2_committed_ 清）
@@ -844,46 +1015,40 @@ TEST(Observe, MarginalAcceptFraction)
     EXPECT_EQ(s.state, State::OK); // 观测项不触发迁移
 }
 
-// 局部预算 2 次先用；用尽后自动升到全局 1 次；全部用尽才报 exhausted
-TEST(R2, LocalThenGlobalThenExhausted)
+// 窗口内抽取次数不限（只记录、不做预算）：连着失败也还能续抽
+TEST(R2, WindowDrawsUnlimited)
 {
     HealthMonitor h;
     h.Configure(R2Cfg());
     const Eigen::Matrix4d odom = PoseXY(0.0, 0.0, 0.0);
     double t = 0.0;
     PrepareLost(h, t, odom, odom, odom);
-    FeedStill(h, odom, 101.6, 5); // 持续喂静止 odom 到 102.0，保持新鲜
+    FeedStill(h, odom, t + 0.1, 80); // 窗口期 odom 保持新鲜
 
-    R2Decision d = h.EvaluateR2(t);
-    ASSERT_TRUE(d.ok);
-    EXPECT_FALSE(d.global);
-    ASSERT_TRUE(h.BeginR2Attempt(d.global, t));
-    h.OnR2AttemptFailed("fpfh_below_threshold");
+    ASSERT_TRUE(h.EvaluateR2(t).ok);
+    ASSERT_GT(h.BeginR2Window(t), 0.0);
+    for (int i = 0; i < 5; ++i)
+    {
+        ASSERT_TRUE(h.BeginR2Draw(i > 0, t + 0.2 * i)) << "draw " << i;
+        h.OnR2AttemptFailed("icp_verify_below_threshold");
+    }
+    EXPECT_EQ(h.R2DrawCount(), 5);
 
-    d = h.EvaluateR2(t + 0.1);
+    // 窗口仍在、未到点：判决仍是 window_continue
+    const R2Decision d = h.EvaluateR2(t + 1.1);
     ASSERT_TRUE(d.ok) << d.reason;
-    EXPECT_FALSE(d.global);
-    ASSERT_TRUE(h.BeginR2Attempt(d.global, t + 0.1));
+    EXPECT_EQ(d.reason, "window_continue");
 
-    d = h.EvaluateR2(t + 0.2); // 局部已用 2 次
-    ASSERT_TRUE(d.ok) << d.reason;
-    EXPECT_TRUE(d.global);
-    EXPECT_EQ(d.reason, "ok");
-    ASSERT_TRUE(h.BeginR2Attempt(true, t + 0.2));
-
-    d = h.EvaluateR2(t + 0.3);
-    EXPECT_FALSE(d.ok);
-    EXPECT_EQ(d.reason, "attempts_exhausted");
-    EXPECT_FALSE(h.BeginR2Attempt(true, t + 0.3));
-
-    Snapshot s = h.Get(t + 0.3, true, 2);
-    EXPECT_EQ(s.r2_local_attempts, 2);
-    EXPECT_EQ(s.r2_global_attempts, 1);
+    ASSERT_TRUE(h.BeginR2Draw(true, t + 1.2));
+    const Snapshot s = h.Get(t + 1.2, true, 2);
     EXPECT_EQ(s.recovery_stage, "r2_global");
-    EXPECT_EQ(s.r2_block_reason, "attempts_exhausted");
+    EXPECT_EQ(s.r2_draws, 6);
+    EXPECT_EQ(s.r2_block_reason, "running");
+    EXPECT_TRUE(s.r2_window_open);
+    EXPECT_GT(s.r2_window_remaining_s, 0.0);
 }
 
-// 回到 OK 开新 episode：R2 阶段与预算一并重置
+// 回到 OK 开新 episode：窗口、抽取计数、阶段一并重置
 TEST(R2, ResetOnOk)
 {
     HealthMonitor h;
@@ -891,7 +1056,8 @@ TEST(R2, ResetOnOk)
     const Eigen::Matrix4d odom = PoseXY(0.0, 0.0, 0.0);
     double t = 0.0;
     PrepareLost(h, t, odom, odom, odom);
-    ASSERT_TRUE(h.BeginR2Attempt(false, t));
+    ASSERT_GT(h.BeginR2Window(t), 0.0);
+    ASSERT_TRUE(h.BeginR2Draw(false, t));
     h.OnR2Committed(odom, odom, 2, t);
 
     // 3 连接受（fitness > threshold+0.05）回 OK
@@ -901,8 +1067,8 @@ TEST(R2, ResetOnOk)
     ASSERT_EQ(h.Get(t + 1.5, true, 2).state, State::OK);
 
     const Snapshot s = h.Get(t + 1.5, true, 2);
-    EXPECT_EQ(s.r2_local_attempts, 0);
-    EXPECT_EQ(s.r2_global_attempts, 0);
+    EXPECT_FALSE(s.r2_window_open);
+    EXPECT_EQ(s.r2_draws, 0);
     EXPECT_EQ(s.recovery_stage, "none");
     EXPECT_EQ(s.r2_block_reason, "not_evaluated");
     EXPECT_FALSE(h.TakeR2ConfirmFailed());
@@ -912,12 +1078,19 @@ TEST(R2, ResetOnOk)
 // 窗过后紧接一次 R2 local（阶梯 R1 → R2_local×2 → R3 → R2_local×1 → R2_global×1）。
 namespace
 {
-// LOST + 静止 odom 新鲜 + R1 已试过（EvaluateR1 判 ok，只登记不提交）
+// LOST + 静止 odom 新鲜（R1 由各测试自行 Evaluate 一次登记 r1_tried_）
 void PrepareR3Ready(HealthMonitor &h, double &t, const Eigen::Matrix4d &odom_T_base)
 {
     PrepareLost(h, t, odom_T_base, odom_T_base, odom_T_base);
     FeedStill(h, odom_T_base, 101.65, 10); // 到 102.55，保持静止 + odom 新鲜
     t = 102.55;
+}
+
+// 开 R2 窗口并把窗口时间走完（静止 odom 保持新鲜）：到点即可交接 R3
+void ExpireR2Window(HealthMonitor &h, const Eigen::Matrix4d &odom_T_base, double t)
+{
+    ASSERT_NEAR(h.BeginR2Window(t), t + 15.0, 1e-9);
+    FeedStill(h, odom_T_base, t + 0.1, 153); // 到 t + 15.3，越过截止时刻
 }
 } // namespace
 
@@ -947,8 +1120,8 @@ TEST(R3, DisabledBlocks)
     EXPECT_FALSE(h.BeginR3Attempt(t));
 }
 
-// 台阶顺序：R1 未试 → 两个局部 R2 预算未用尽 都不得越级到 R3
-TEST(R3, OrderAfterR1AndLocals)
+// 台阶顺序：R1 未试 → R2 窗口未到点 都不得越级到 R3
+TEST(R3, OrderAfterR1AndR2Window)
 {
     HealthMonitor h;
     h.Configure(R2Cfg());
@@ -961,21 +1134,20 @@ TEST(R3, OrderAfterR1AndLocals)
     // R1 判定可行（即使不实际提交，也算「R1 已试过」）
     const R1Decision r1 = h.EvaluateR1(odom, 1, t);
     ASSERT_TRUE(r1.ok) << r1.reason;
-    EXPECT_EQ(h.EvaluateR3(t).reason, "r2_local_pending");
+    EXPECT_EQ(h.EvaluateR3(t).reason, "r2_window_pending");
 
-    ASSERT_TRUE(h.BeginR2Attempt(false, t));
-    h.OnR2AttemptFailed("icp_rejected");
-    EXPECT_EQ(h.EvaluateR3(t + 0.1).reason, "r2_local_pending");
+    // 窗口开着、还没到点：仍然不许进 R3
+    ExpireR2Window(h, odom, t);
+    EXPECT_EQ(h.EvaluateR3(t + 5.0).reason, "r2_window_pending");
 
-    ASSERT_TRUE(h.BeginR2Attempt(false, t + 0.1));
-    h.OnR2AttemptFailed("icp_rejected");
-    const R3Decision d = h.EvaluateR3(t + 0.2);
+    // 到点后准入
+    const R3Decision d = h.EvaluateR3(t + 15.3);
     EXPECT_TRUE(d.ok) << d.reason;
     EXPECT_EQ(d.reason, "ok");
 }
 
-// 局部预算用尽后准入；开始即扣预算、置阶段；每个 episode 只跑一次
-TEST(R3, AdmitsAfterLocalsAndRunsOnce)
+// R2 窗口到点后准入；开始即扣预算、置阶段；每个 episode 只跑一次
+TEST(R3, AdmitsAfterWindowExpiryAndRunsOnce)
 {
     HealthMonitor h;
     h.Configure(R2Cfg());
@@ -983,30 +1155,27 @@ TEST(R3, AdmitsAfterLocalsAndRunsOnce)
     double t = 0.0;
     PrepareR3Ready(h, t, odom);
     ASSERT_TRUE(h.EvaluateR1(odom, 1, t).ok);
-    ASSERT_TRUE(h.BeginR2Attempt(false, t));
-    h.OnR2AttemptFailed("fpfh_below_threshold");
-    ASSERT_TRUE(h.BeginR2Attempt(false, t + 0.1));
-    h.OnR2AttemptFailed("verify_below_threshold");
+    ExpireR2Window(h, odom, t);
 
-    const R3Decision d = h.EvaluateR3(t + 0.2);
+    const R3Decision d = h.EvaluateR3(t + 15.3);
     ASSERT_TRUE(d.ok) << d.reason;
 
-    Snapshot s = h.Get(t + 0.2, true, 1);
+    Snapshot s = h.Get(t + 15.3, true, 1);
     EXPECT_TRUE(s.r3_enabled);
     EXPECT_EQ(s.r3_attempts, 0);
     EXPECT_LT(s.last_r3_age_s, 0.0);
     EXPECT_EQ(s.r3_block_reason, "ok");
     EXPECT_FALSE(s.reset_suppressed);
 
-    ASSERT_TRUE(h.BeginR3Attempt(t + 0.2));
-    s = h.Get(t + 0.2, true, 1);
+    ASSERT_TRUE(h.BeginR3Attempt(t + 15.3));
+    s = h.Get(t + 15.3, true, 1);
     EXPECT_EQ(s.recovery_stage, "r3");
     EXPECT_EQ(s.r3_attempts, 1);
     EXPECT_EQ(s.r3_block_reason, "running");
     EXPECT_NEAR(s.last_r3_age_s, 0.0, 1e-9);
 
-    EXPECT_FALSE(h.BeginR3Attempt(t + 0.3));
-    EXPECT_EQ(h.EvaluateR3(t + 0.3).reason, "attempts_exhausted");
+    EXPECT_FALSE(h.BeginR3Attempt(t + 15.4));
+    EXPECT_EQ(h.EvaluateR3(t + 15.4).reason, "attempts_exhausted");
 }
 
 // 复位成功：suppress 窗内 R1/R2/R3 全部按住、超时类迁移也延后；窗过后自动放开
@@ -1018,38 +1187,35 @@ TEST(R3, SuppressWindowBlocksAndExpires)
     double t = 0.0;
     PrepareR3Ready(h, t, odom);
     ASSERT_TRUE(h.EvaluateR1(odom, 1, t).ok);
-    ASSERT_TRUE(h.BeginR2Attempt(false, t));
-    h.OnR2AttemptFailed("icp_rejected");
-    ASSERT_TRUE(h.BeginR2Attempt(false, t + 0.1));
-    h.OnR2AttemptFailed("icp_rejected");
-    ASSERT_TRUE(h.EvaluateR3(t + 0.2).ok);
-    ASSERT_TRUE(h.BeginR3Attempt(t + 0.2));
+    ExpireR2Window(h, odom, t);
+    ASSERT_TRUE(h.EvaluateR3(t + 15.3).ok);
+    ASSERT_TRUE(h.BeginR3Attempt(t + 15.3));
 
-    h.OnR3Committed(t + 0.2); // suppress_until = t + 2.2
-    Snapshot s = h.Get(t + 0.3, true, 1);
+    h.OnR3Committed(t + 15.3); // suppress_until = t + 17.3
+    Snapshot s = h.Get(t + 15.4, true, 1);
     EXPECT_TRUE(s.reset_suppressed);
     EXPECT_NEAR(s.reset_suppress_remaining_s, 1.9, 1e-9);
     EXPECT_EQ(s.r3_block_reason, "committed");
     EXPECT_EQ(s.state, State::LOST); // 复位不改状态
 
-    EXPECT_EQ(h.EvaluateR1(odom, 1, t + 0.3).reason, "after_r3");
-    EXPECT_EQ(h.EvaluateR2(t + 0.3).reason, "suppressed");
-    EXPECT_EQ(h.EvaluateR3(t + 0.3).reason, "suppressed");
-    h.Evaluate(t + 0.3);
-    EXPECT_EQ(h.Get(t + 0.3, true, 1).state, State::LOST);
+    EXPECT_EQ(h.EvaluateR1(odom, 1, t + 15.4).reason, "after_r3");
+    EXPECT_EQ(h.EvaluateR2(t + 15.4).reason, "suppressed");
+    EXPECT_EQ(h.EvaluateR3(t + 15.4).reason, "suppressed");
+    h.Evaluate(t + 15.4);
+    EXPECT_EQ(h.Get(t + 15.4, true, 1).state, State::LOST);
 
     // 窗内持续喂静止 odom（扫描恢复后的正常流）
-    FeedStill(h, odom, t + 0.4, 17); // 到 t + 2.0
-    EXPECT_EQ(h.EvaluateR2(t + 2.0).reason, "suppressed");
+    FeedStill(h, odom, t + 15.5, 17); // 到 t + 17.1
+    EXPECT_EQ(h.EvaluateR2(t + 17.1).reason, "suppressed");
 
-    FeedStill(h, odom, t + 2.3, 3); // 到 t + 2.5，窗已过
-    s = h.Get(t + 2.5, true, 1);
+    FeedStill(h, odom, t + 17.4, 3); // 到 t + 17.6，窗已过
+    s = h.Get(t + 17.6, true, 1);
     EXPECT_FALSE(s.reset_suppressed);
     EXPECT_LT(s.reset_suppress_remaining_s, 0.0);
 }
 
-// 窗过后阶梯下一步 = R2_local×1（R3 授予的额外局部尝试），再之后才允许全局
-TEST(R3, GrantAddsLadderLocal)
+// 复位成功清窗口：抑制窗过后 R2 可开一个新窗口（清图后用整图重抽）
+TEST(R3, NewR2WindowAfterCommit)
 {
     HealthMonitor h;
     h.Configure(R2Cfg());
@@ -1057,31 +1223,28 @@ TEST(R3, GrantAddsLadderLocal)
     double t = 0.0;
     PrepareR3Ready(h, t, odom);
     ASSERT_TRUE(h.EvaluateR1(odom, 1, t).ok);
-    ASSERT_TRUE(h.BeginR2Attempt(false, t));
-    h.OnR2AttemptFailed("icp_rejected");
-    ASSERT_TRUE(h.BeginR2Attempt(false, t + 0.1));
-    h.OnR2AttemptFailed("icp_rejected");
-    ASSERT_TRUE(h.EvaluateR3(t + 0.2).ok);
-    ASSERT_TRUE(h.BeginR3Attempt(t + 0.2));
-    h.OnR3Committed(t + 0.2);
-    FeedStill(h, odom, t + 0.4, 21); // 到 t + 2.4，窗过 + 静止
+    ExpireR2Window(h, odom, t);
+    ASSERT_TRUE(h.EvaluateR3(t + 15.3).ok);
+    ASSERT_TRUE(h.BeginR3Attempt(t + 15.3));
+    h.OnR3Committed(t + 15.3);
+    FeedStill(h, odom, t + 15.4, 21); // 到 t + 17.4（> 抑制窗 t + 17.3）
 
-    R2Decision d = h.EvaluateR2(t + 2.4);
+    const R2Decision d = h.EvaluateR2(t + 17.4);
     ASSERT_TRUE(d.ok) << d.reason;
-    EXPECT_FALSE(d.global);
-    ASSERT_TRUE(h.BeginR2Attempt(false, t + 2.4)); // R3 后的那一次局部
-    EXPECT_FALSE(h.BeginR2Attempt(false, t + 2.5)); // 局部总额已尽
-    h.OnR2AttemptFailed("icp_rejected");
-
-    d = h.EvaluateR2(t + 2.5);
-    ASSERT_TRUE(d.ok) << d.reason;
-    EXPECT_TRUE(d.global);
-    ASSERT_TRUE(h.BeginR2Attempt(true, t + 2.5));
-    EXPECT_EQ(h.EvaluateR2(t + 2.6).reason, "attempts_exhausted");
+    EXPECT_EQ(d.reason, "ok");
+    EXPECT_NEAR(h.BeginR2Window(t + 17.4), t + 32.4, 1e-9);
+    ASSERT_TRUE(h.BeginR2Draw(true, t + 17.5)); // 清图后首选整图
+    const Snapshot s = h.Get(t + 17.5, true, 1);
+    EXPECT_EQ(s.recovery_stage, "r2_global");
+    EXPECT_EQ(s.r2_draws, 1);
+    EXPECT_TRUE(s.r2_window_open);
+    EXPECT_NEAR(s.r2_window_remaining_s, 14.9, 1e-9);
+    // R3 本回合预算已用尽，不再准入
+    EXPECT_EQ(h.EvaluateR3(t + 17.5).reason, "attempts_exhausted");
 }
 
-// 服务返回 moving：R3 记失败、预算不退（不反复打 LIO），阶梯落到 R2_local×1
-TEST(R3, FailureAdvancesLadder)
+// 服务返回 moving：R3 记失败、预算不退、不重开 R2 窗口，出口只剩主 ICP
+TEST(R3, FailureEndsLadder)
 {
     HealthMonitor h;
     h.Configure(R2Cfg());
@@ -1089,28 +1252,22 @@ TEST(R3, FailureAdvancesLadder)
     double t = 0.0;
     PrepareR3Ready(h, t, odom);
     ASSERT_TRUE(h.EvaluateR1(odom, 1, t).ok);
-    ASSERT_TRUE(h.BeginR2Attempt(false, t));
-    h.OnR2AttemptFailed("icp_rejected");
-    ASSERT_TRUE(h.BeginR2Attempt(false, t + 0.1));
-    h.OnR2AttemptFailed("icp_rejected");
-
-    const R3Decision d = h.EvaluateR3(t + 0.2);
-    ASSERT_TRUE(d.ok) << d.reason;
-    ASSERT_TRUE(h.BeginR3Attempt(t + 0.2));
+    ExpireR2Window(h, odom, t);
+    ASSERT_TRUE(h.EvaluateR3(t + 15.3).ok);
+    ASSERT_TRUE(h.BeginR3Attempt(t + 15.3));
     h.OnR3AttemptFailed("moving");
 
-    Snapshot s = h.Get(t + 0.3, true, 1);
+    Snapshot s = h.Get(t + 15.4, true, 1);
     EXPECT_EQ(s.r3_attempts, 1);
     EXPECT_EQ(s.r3_block_reason, "moving");
     EXPECT_EQ(s.recovery_stage, "none");
-    EXPECT_EQ(h.EvaluateR3(t + 0.3).reason, "attempts_exhausted");
-    EXPECT_EQ(h.EvaluateR1(odom, 1, t + 0.3).reason, "after_r3");
-    const R2Decision r2 = h.EvaluateR2(t + 0.3);
-    ASSERT_TRUE(r2.ok) << r2.reason;
-    EXPECT_FALSE(r2.global); // 阶梯下一步仍是局部
+    EXPECT_EQ(h.EvaluateR3(t + 15.4).reason, "attempts_exhausted");
+    EXPECT_EQ(h.EvaluateR1(odom, 1, t + 15.4).reason, "after_r3");
+    // 新窗口只由 R3 成功授予：失败不重开，本回合窗口仍是「已用尽」
+    EXPECT_EQ(h.EvaluateR2(t + 15.4).reason, "window_used");
 }
 
-// 新 episode（回 OK / 操作员重定位）：R3 预算、抑制窗一并重置
+// 新 episode（回 OK / 操作员重定位）：R2 窗口、R3 预算、抑制窗一并重置
 TEST(R3, ResetOnOk)
 {
     HealthMonitor h;
@@ -1119,20 +1276,19 @@ TEST(R3, ResetOnOk)
     double t = 0.0;
     PrepareR3Ready(h, t, odom);
     ASSERT_TRUE(h.EvaluateR1(odom, 1, t).ok);
-    ASSERT_TRUE(h.BeginR2Attempt(false, t));
-    h.OnR2AttemptFailed("icp_rejected");
-    ASSERT_TRUE(h.BeginR2Attempt(false, t + 0.1));
-    h.OnR2AttemptFailed("icp_rejected");
-    ASSERT_TRUE(h.EvaluateR3(t + 0.2).ok);
-    ASSERT_TRUE(h.BeginR3Attempt(t + 0.2));
-    h.OnR3Committed(t + 0.2);
+    ExpireR2Window(h, odom, t);
+    ASSERT_TRUE(h.EvaluateR3(t + 15.3).ok);
+    ASSERT_TRUE(h.BeginR3Attempt(t + 15.3));
+    h.OnR3Committed(t + 15.3);
 
-    h.ForceOk(t + 0.5, "initialpose");
-    const Snapshot s = h.Get(t + 0.5, true, 1);
+    h.ForceOk(t + 15.5, "initialpose");
+    const Snapshot s = h.Get(t + 15.5, true, 1);
     EXPECT_EQ(s.state, State::OK);
     EXPECT_EQ(s.r3_attempts, 0);
     EXPECT_EQ(s.r3_block_reason, "not_evaluated");
     EXPECT_FALSE(s.reset_suppressed);
     EXPECT_LT(s.reset_suppress_remaining_s, 0.0);
-    EXPECT_FALSE(h.BeginR3Attempt(t + 0.6));
+    EXPECT_FALSE(s.r2_window_open);
+    EXPECT_EQ(s.r2_draws, 0);
+    EXPECT_FALSE(h.BeginR3Attempt(t + 15.6));
 }

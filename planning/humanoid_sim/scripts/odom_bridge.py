@@ -27,6 +27,16 @@ cmd_vel 链路：
   - P6b 输入沉默时由 20Hz 定时器接管：末目标≈0（取消/门控停的零帧收尾）走快车道
     立即续刹到零；末目标≠0（上游崩溃形状）保沉默 T 秒后强制归零 ramp（死人开关）。
     详见 _silence_timer_cb。
+
+定位失效锁零（/loc_stop，P0-3）：
+  open3d_loc 在 LOST 持续 loc_stop_after_s 后发 /loc_stop=true。本桥把执行层目标
+  压到零（仍走 VelocityRateLimiter 的减速夹板，不是硬切），nav2 在此期间照常发
+  /cmd_vel，但指令被关在门外；定位恢复（非 LOST）open3d 发 false，限幅器按 max_ax
+  自然加速回 nav2 指令，控制权自动交还。
+  - 回执 /loc_stop_applied 由 20Hz 定时器刷新，供 open3d 作为「执行层确已刹停」的
+    独立静止证据（R1/R3 的 still 支路）。
+  - 释放只认显式 false：open3d 死掉时锁零保持=机器人原地站住，这是安全侧失败；
+    不设本地超时自动解锁（否则定位没了还会自己恢复行走）。
 """
 
 import rclpy
@@ -34,6 +44,7 @@ from rclpy.node import Node
 from rclpy.qos import QoSProfile, ReliabilityPolicy, DurabilityPolicy
 from nav_msgs.msg import Odometry
 from geometry_msgs.msg import TransformStamped, Twist
+from std_msgs.msg import Bool
 from tf2_ros import TransformBroadcaster
 import numpy as np
 from scipy.spatial.transform import Rotation
@@ -161,6 +172,10 @@ class OdomBridge(Node):
         # base ŷ = 物理右，底盘 +y = 左，同理。不取负则 yaw 闭环负增益 ⇒ 原地转圈。
         # 注意：仅命令路取负；/odom twist 反馈走 R_mount⁻¹ 同一 z-down 口径，不取负。
         self.declare_parameter('invert_cmd_vel_yz', False)
+        # --- 定位失效锁零（/loc_stop，open3d_loc 发；false=不接锁，behavior 同旧版）---
+        self.declare_parameter('loc_stop_enable', True)
+        self.declare_parameter('loc_stop_topic', '/loc_stop')
+        self.declare_parameter('loc_stop_applied_topic', '/loc_stop_applied')
 
         self.body_to_footprint_z = self.get_parameter('body_to_footprint_z').value
         self.odom_frame = self.get_parameter('odom_frame').value
@@ -230,6 +245,18 @@ class OdomBridge(Node):
             self._silence_timer = self.create_timer(
                 SILENCE_TIMER_PERIOD, self._silence_timer_cb)
 
+            # --- 定位失效锁零（P0-3）：/loc_stop -> 目标压零；/loc_stop_applied 回执 ---
+            self._loc_stop_enable = self.get_parameter('loc_stop_enable').value
+            self._loc_stop_active = False
+            self._loc_stop_pub = None
+            self._loc_stop_sub = None
+            if self._loc_stop_enable:
+                self._loc_stop_pub = self.create_publisher(
+                    Bool, self.get_parameter('loc_stop_applied_topic').value, 10)
+                self._loc_stop_sub = self.create_subscription(
+                    Bool, self.get_parameter('loc_stop_topic').value,
+                    self._loc_stop_cb, 10)
+
         self.get_logger().info(
             f'OdomBridge 启动:\n'
             f'  输入: {input_topic}\n'
@@ -247,6 +274,11 @@ class OdomBridge(Node):
                 f' cmd_silence_timeout_s={self._cmd_silence_timeout})'
                 f' invert_yz={self.get_parameter("invert_cmd_vel_yz").value}'
                 f'{" [z-down 反号 ACTIVE]" if self.get_parameter("invert_cmd_vel_yz").value else ""}'
+                + (
+                    f'\n  loc_stop lock: {self.get_parameter("loc_stop_topic").value} ->'
+                    f' {self.get_parameter("loc_stop_applied_topic").value} (ack 20Hz)'
+                    if self._loc_stop_enable else '\n  loc_stop lock: DISABLED'
+                )
                 if self._enable_cmd_vel_relay else '\n  cmd_vel relay: DISABLED'
             )
         )
@@ -277,8 +309,40 @@ class OdomBridge(Node):
         vx_in, vy_in, wz_in = msg.linear.x, msg.linear.y, msg.angular.z
         if self.get_parameter('invert_cmd_vel_yz').value:
             vy_in, wz_in = -vy_in, -wz_in
+        if self._loc_stop_active:
+            # 定位 LOST 锁零（P0-3）：nav2 照常发速度，指令在此关在门外；
+            # 目标压零但仍走限幅器减速夹板（max_decel 温柔刹停，不硬切）。
+            vx_in = vy_in = wz_in = 0.0
+            vx, vy, wz = self._rate_limiter.limit(0.0, 0.0, 0.0, now_sec)
+            self._publish_limited(vx, vy, wz, src_msg=None)
+            return
         vx, vy, wz = self._rate_limiter.limit(vx_in, vy_in, wz_in, now_sec)
         self._publish_limited(vx, vy, wz, src_msg=msg)
+
+    def _loc_stop_cb(self, msg: Bool):
+        """定位失效锁零开关（open3d_loc /loc_stop）。
+
+        - true：锁零生效，目标立即压零（限幅器按 max_decel 刹停），停发回执改由
+          20Hz 定时器以 true 刷新（见 _silence_timer_cb）。只认显式 false 释放：
+          open3d 死亡时保持锁零 = 机器人原地站住，安全侧失败。
+        - false：解除锁零，nav2 指令自下一帧起按 max_ax/max_az 自然加速接管。
+        """
+        active = bool(msg.data)
+        if active == self._loc_stop_active:
+            return
+        self._loc_stop_active = active
+        if active:
+            self._rate_limiter._tgt = (0.0, 0.0, 0.0)
+            self._zero_flushed = False
+            self.get_logger().warn(
+                '定位 LOST：/loc_stop=true，执行层锁零（nav2 指令被门控，温柔刹停）')
+        else:
+            self.get_logger().info(
+                '定位恢复：/loc_stop=false，解除锁零，nav2 速度指令恢复接管')
+            if self._loc_stop_pub is not None:
+                ack = Bool()
+                ack.data = False
+                self._loc_stop_pub.publish(ack)
 
     def _publish_limited(self, vx, vy, wz, src_msg=None):
         """发布限幅后指令并记录 _last_published（沉默定时器「值不变不发布」用）。"""
@@ -311,6 +375,13 @@ class OdomBridge(Node):
         （_cmd_vel_relay_cb 限幅之前）已换到底盘口径，限幅器/ramp 全程底盘口径。
         若日后把 invert 挪到出口，此处中间帧 vy/wz 会反号（P6 审核 §3 实现注记）。
         """
+        # 锁零回执必须先于所有早退：open3d 用它作「执行层确已刹停」的独立静止证据
+        # （R1/R3 still 支路）。锁零期间 nav2 仍在发帧，_last_rx 新鲜；即使某刻无帧，
+        # 回执也须持续刷新（hold_fresh_s 超时即视为回执失效）。
+        if self._loc_stop_active and self._loc_stop_pub is not None:
+            ack = Bool()
+            ack.data = True
+            self._loc_stop_pub.publish(ack)
         if self._last_rx is None:
             return
         now = self.get_clock().now().nanoseconds * 1e-9

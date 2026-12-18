@@ -113,12 +113,13 @@ struct Config
     double r1_min_interval_s = 1.5;    // 两次 R1 提交最小间隔
     double r1_odom_fresh_s = 0.5;      // odom 数据新鲜度（静止判据依赖它）
 
-    // R2：有界重定位（只在 LOST + 静止窗启动；顺序梯 粗 FPFH → 粗 ICP 复核 → 精 ICP 确认）
+    // R2：LOST 后的重定位窗口（粗 FPFH → 粗 ICP 复核 → 精 ICP 确认）
+    // LOST 即「主线 ICP 已无力纠漂」：开窗后窗口内背靠背重抽、主线 ICP 整窗让位
+    // （LOST 下主线 innovation 闸关闭时会接受漂移位姿假回 OK，与重抽抢拍）。
+    // 不要求静止、不按次数预算：窗口到点即止，交接 R3。
     bool r2_enable = true;
-    int r2_local_attempts = 2;         // 局部尝试上限（以当前位姿为心裁粗图）
-    int r2_global_attempts = 1;        // 全局尝试上限（整张粗图；局部裁图过小时自动降级过来）
+    double r2_window_s = 15.0;         // 单次 LOST 回合的重定位总窗口（15 s ≈ 4–5 次抽取）
     double r2_confirm_s = 6.0;         // 提交后等一次 ICP 接受的确认窗
-    double r2_timeout_s = 30.0;        // 单次尝试软超时（级间检查，不抢占 Open3D 调用）
 
     // R3：FAST-LIO 清图 + IMU 重初始化（LIO 自身发散时，改位姿无意义）
     // 复位不清位姿（set_pose=false），只清 LIO 内部状态 + 局部图；
@@ -129,11 +130,34 @@ struct Config
     double r3_min_interval_s = 5.0;    // 两次 R3 最小间隔
     double suppress_after_reset_s = 2.0; // 复位后抑制状态迁移的窗口（无扫描期）
 
+    // R3 重锚：复位服务成功后，用 last_good × 当前 odom 反解 map_T_odom 并提交，
+    // 把「以为自己在哪」拉回掉锁前的可信位姿。只改 map→odom，不动 FAST-LIO 内部
+    // （不发 set_pose），语义与 R1 相同、但不受 R1 的静止/位移/龄期约束。
+    bool r3_reanchor_enable = true;
+    // 重锚后的主 ICP 确认宽限：此窗内 R2/R3 不抢拍，让主线 ICP（2 Hz、LOST 下
+    // innovation 闸开）用连续接受自证重锚是否成立；否则 R2 会立刻开新窗抢拍，
+    // 把「重锚正确」判成失败（2026-12-17 D6：R3 后第二个窗再失败 = 永久 LOST）。
+    double r3_reanchor_confirm_s = 5.0;
+    // 桥侧锁零回执作为独立静止证据（与 odom / cmd 支路 OR）。
+    // 作用：LOST 期间导航仍在发速度（cmd 支路不成立），odom 发散（odom 支路不成立），
+    // 但执行层已按零目标刹停——回执是第三条证据；桥未升级（无回执）时该支路恒 false，
+    // 行为与改动前完全一致。
+    bool hold_still_enable = true;
+    double hold_fresh_s = 1.0;         // 回执新鲜度（桥活着才认）
+
     // 静止窗（R1 准入；速度取 1.0 s 窗，路程/样本数取 static_hold_s 窗）
     double static_speed_mps = 0.05;
     double static_hold_s = 1.0;
     double static_path_m = 0.10;
     int static_min_samples = 8;
+
+    // Δ4：/cmd_vel 静默作为独立静止证据（与 odom 判据 OR）
+    // 幽灵速度时 odom 判据永远不成立，而「已下发停车」是独立证据；
+    // 若话题从未发布（has_cmd_=false）则该支路不生效，不会误开恢复。
+    bool static_cmd_enable = true;
+    double static_cmd_hold_s = 2.5;    // 持续零指令多久才算静默
+    double static_cmd_eps_mps = 0.01;  // 线速度视为零的门限
+    double static_cmd_eps_rps = 0.02;  // 角速度视为零的门限
 };
 
 struct Snapshot
@@ -169,6 +193,12 @@ struct Snapshot
     double odom_phys_thr_m = 0.0;
     double odom_speed_mps = 0.0;
     bool still = false;
+    bool still_odom = false;   // 静止支路：odom 速度/路程/样本
+    bool still_cmd = false;    // 静止支路：/cmd_vel 持续零指令
+    bool still_hold = false;   // 静止支路：桥侧锁零回执新鲜
+    bool hold_applied = false; // 桥侧是否回报「已锁零速」
+    double hold_ack_age_s = -1.0;
+    double cmd_quiet_s = -1.0; // 最近一次非零指令距现在（-1 = 从未收到 cmd）
 
     bool loc_initialized = false;
     bool data_ok = true;
@@ -185,11 +215,12 @@ struct Snapshot
     bool recovering = false;
     std::string r1_block_reason = "not_evaluated";
 
-    // 恢复梯子（R2）：仅 LOST 启动；成功提交后进入确认窗（r2_confirm）
+    // 恢复梯子（R2）：仅 LOST 启动；整窗背靠背重抽；成功提交后进入确认窗
     bool r2_enabled = false;
-    std::string recovery_stage = "none"; // none | r2_local | r2_global | r2_confirm | r3
-    int r2_local_attempts = 0;
-    int r2_global_attempts = 0;
+    std::string recovery_stage = "none"; // none | r2_window | r2_local | r2_global | r2_confirm | r3
+    bool r2_window_open = false;         // 本回合窗口是否已用（每 LOST 回合只开一次）
+    double r2_window_remaining_s = -1.0; // 窗口剩余（-1 = 未开/已关）
+    int r2_draws = 0;                    // 本窗口已抽取次数（只记录）
     double r2_confirm_remaining_s = -1.0;
     std::string r2_block_reason = "not_evaluated";
 
@@ -200,6 +231,8 @@ struct Snapshot
     std::string r3_block_reason = "not_evaluated";
     bool reset_suppressed = false;
     double reset_suppress_remaining_s = -1.0;
+    bool r3_reanchored = false;               // 本次 R3 是否成功重锚（否则只清图）
+    double r3_reanchor_confirm_remaining_s = -1.0;
 
     double map_T_base_x = 0.0;
     double map_T_base_y = 0.0;
@@ -222,11 +255,10 @@ struct R1Decision
     Eigen::Matrix4d map_T_odom = Eigen::Matrix4d::Identity();
 };
 
-/// @brief R2 判决：ok 时 global 表示本次应走整张粗图（局部预算已用尽）
+/// @brief R2 判决：ok=true 表示本回合可开重定位窗口
 struct R2Decision
 {
     bool ok = false;
-    bool global = false;
     std::string reason = "not_evaluated";
 };
 
@@ -235,6 +267,14 @@ struct R3Decision
 {
     bool ok = false;
     std::string reason = "not_evaluated";
+};
+
+/// @brief last_good 快照（R3 重锚用；只出 pose 与时间，不含 odom 侧约束）
+struct LastGood
+{
+    bool valid = false;
+    Eigen::Matrix4d map_T_base = Eigen::Matrix4d::Identity();
+    double t = 0.0;
 };
 
 class HealthMonitor
@@ -262,6 +302,11 @@ public:
         fast_retry_count_ = 0;
         last_rejected_ = false;
         still_ = false;
+        still_odom_ = false;
+        still_cmd_ = false;
+        still_hold_ = false;
+        // has_cmd_/last_nonzero_cmd_t_ 是外部指令通道的历史，不能随 arm 清零：
+        // 清零会让「启动时早已停车」也白等一个 hold 窗；重臂定后仍以真实指令为准。
         has_good_ = false;
         r1_attempts_ = 0;
         r1_tried_ = false;
@@ -305,6 +350,44 @@ public:
         ResetR3Locked();
         has_ref_ = false; // 下一次 odom 重设 travel 基准
         samples_.clear();
+    }
+
+    /// @brief 每个 /cmd_vel 回调调用一次（Δ4 静止证据，独立于 odom 速度）
+    /// @param lin_mps 线速度模长（x/y 平面合速度）
+    /// @param ang_rps 偏航角速度绝对值
+    /// 首条消息（即使为零）开始计时，保证至少观察满 static_cmd_hold_s；
+    /// 之后任何超门限指令都把静默计时重新归零。话题停发不算非零指令，
+    /// 停发后的静默同样有效（由 Odom 心跳保证 still_cmd 不会在死链上成立）。
+    void OnCmd(double lin_mps, double ang_rps, double now)
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (!cfg_.enable)
+            return;
+        if (!has_cmd_)
+        {
+            has_cmd_ = true;
+            last_nonzero_cmd_t_ = now;
+        }
+        if (std::fabs(lin_mps) > cfg_.static_cmd_eps_mps ||
+            std::fabs(ang_rps) > cfg_.static_cmd_eps_rps)
+            last_nonzero_cmd_t_ = now;
+    }
+
+    /// @brief 桥侧锁零回执（/loc_stop_applied）：执行层真实收到并已按零目标刹停
+    ///
+    /// 这是一条独立静止证据：LOST 期间 nav2 仍在发速度（cmd 支路不成立），
+    /// FAST-LIO 发散时 odom 支路也不成立；回执证明「车没在动，是指令被
+    /// 执行层拿掉了」。桥未升级（无回执）时该支路恒 false，行为与改动前一致。
+    /// 回执停止刷新（桥死）超过 hold_fresh_s 即作废——不允许死链点亮静止。
+    void SetHoldApplied(bool applied, double now)
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (!cfg_.enable)
+            return;
+        hold_applied_ = applied;
+        hold_ack_t_ = applied ? now : -1e9;
+        still_hold_ = HoldStillLocked(now);
+        still_ = still_odom_ || still_cmd_ || still_hold_;
     }
 
     /// @brief 每个 /Odometry 回调调用一次
@@ -361,11 +444,19 @@ public:
         while (!phys_hist_.empty() && now - phys_hist_.front().t > 5.0)
             phys_hist_.pop_front();
 
-        // 静止窗（用于状态输出；恢复梯子后续步骤再消费）
+        // 静止窗（R1/R2/R3 准入）。Δ4：odom 静止 OR cmd 静默 OR 桥锁回执——
+        // FAST-LIO 幽灵速度时 odom 支路永远不成立；「已下发零指令」是独立证据，
+        // 但 LOST 期间 nav2 仍在发速度，cmd 支路也不成立；桥锁回执（见
+        // SetHoldApplied）说明执行层已按零目标刹停。三者都可能误判（odom 噪声 /
+        // 指令未生效 / 回执与实车不符），取 OR 放宽准入，具体恢复仍要过各自的
+        // 位姿/配准校验。
         const double v = OdomSpeedLocked(now);
-        still_ = (v >= 0.0 && v <= cfg_.static_speed_mps &&
-                  WindowPathLocked(now, cfg_.static_hold_s) <= cfg_.static_path_m &&
-                  CountSamplesLocked(now, cfg_.static_hold_s) >= cfg_.static_min_samples);
+        still_odom_ = (v >= 0.0 && v <= cfg_.static_speed_mps &&
+                       WindowPathLocked(now, cfg_.static_hold_s) <= cfg_.static_path_m &&
+                       CountSamplesLocked(now, cfg_.static_hold_s) >= cfg_.static_min_samples);
+        still_cmd_ = StillCmdLocked(now);
+        still_hold_ = HoldStillLocked(now);
+        still_ = still_odom_ || still_cmd_ || still_hold_;
 
         // R3 复位后无扫描期：odom 仍记流水但抑制迁移（plan §6.5）
         if (state_ == State::OK && phys_net > PhysThresholdLocked() && !SuppressedLocked(now))
@@ -589,12 +680,12 @@ public:
 
     /// @brief R2 准入（不改定位状态；只记录最近一次判决原因供 /loc_status）
     ///
-    /// R2 是「真实移动后 last_good 已不是答案」时的有界重定位，所以刻意不检查
-    /// last_good 年龄与 odom 净位移（那两条正是 R1 的地盘）。只要求：
+    /// R2 是「真实移动后 last_good 已不是答案」时的重定位，所以刻意不检查
+    /// last_good 年龄与 odom 净位移（那两条正是 R1 的地盘），也不要求静止：
+    /// LOST 下主线 ICP 已无力纠漂，静止条件只会让窗口空转。只要求：
     ///   - LOST（DEGRADED 先由 R1/常规 ICP 处理；R1 在真实移动下会自己让位）
-    ///   - 恢复梯子 + R2 开启、当前不在确认窗
-    ///   - odom 新鲜、静止（运动中不启动重定位，避免把运动模糊吃进配准）
-    ///   - 局部/全局预算至少剩一项；局部先用，用尽后才升到全局
+    ///   - 恢复梯子 + R2 开启、当前不在确认窗、本回合窗口未用过
+    ///   - odom 新鲜
     R2Decision EvaluateR2(double now)
     {
         std::lock_guard<std::mutex> lk(mu_);
@@ -621,55 +712,77 @@ public:
             return deny("suppressed");
         if (r2_confirming_)
             return deny("confirming");
+        // R3 重锚后的主 ICP 确认宽限：重锚已把 map 位姿拉回 last_good，先让主线
+        // ICP 自证（连续接受回 OK）；此窗内抢开新窗会把「重锚正确」判成失败。
+        if (ReanchorConfirmLocked(now))
+            return deny("reanchor_confirm");
+        // 窗口已开且未到点：继续在窗内重抽（数据前置失败的拍可用下一拍再进）
+        if (r2_window_open_ && now <= r2_window_deadline_)
+        {
+            d.ok = true;
+            d.reason = "window_continue";
+            last_r2_reason_ = d.reason;
+            return d;
+        }
+        if (r2_window_open_)
+            return deny("window_used");
         if (!has_odom_ || now - last_odom_t_ > cfg_.r1_odom_fresh_s)
             return deny("odom_stale");
-        if (!still_)
-            return deny("not_still");
-
-        // 阶梯 R2_local×2 → R3 → R2_local×1：R3 成功后授予 1 次额外局部尝试
-        const int local_left = cfg_.r2_local_attempts - r2_local_attempts_ + r2_local_grant_;
-        const int global_left = cfg_.r2_global_attempts - r2_global_attempts_;
-        if (local_left <= 0 && global_left <= 0)
-            return deny("attempts_exhausted");
 
         d.ok = true;
-        d.global = (local_left <= 0);
         d.reason = "ok";
-        last_r2_reason_ = d.global ? "ok_global" : "ok_local";
+        last_r2_reason_ = "ok";
         return d;
     }
 
-    /// @brief 扣一次 R2 预算并置阶段；返回 false 表示预算已尽/状态不允许
-    bool BeginR2Attempt(bool global, double now)
+    /// @brief 开一个重定位窗口；返回窗口截止时刻（<0 = 不可开）
+    ///
+    /// 每 LOST 回合只开一次：窗口到点即止，交接 R3（R3 提交后再开新窗）。
+    /// 窗口内主线 ICP 整窗让位（见 global_localization.cpp 的 TryRecoveryR2）。
+    /// 窗口已开且未到点时幂等返回原截止时刻（跨拍续抽）。
+    double BeginR2Window(double now)
     {
         std::lock_guard<std::mutex> lk(mu_);
         if (!armed_ || state_ != State::LOST || r2_confirming_)
+            return -1.0;
+        if (r2_window_open_)
+            return (now <= r2_window_deadline_) ? r2_window_deadline_ : -1.0;
+        r2_window_open_ = true;
+        r2_window_start_ = now;
+        r2_window_deadline_ = now + cfg_.r2_window_s;
+        r2_draws_ = 0;
+        r2_stage_ = "r2_window";
+        last_r2_t_ = now;
+        last_r2_reason_ = "running";
+        return r2_window_deadline_;
+    }
+
+    /// @brief 窗口内取一次抽取：计数 + 置阶段（global=true 走整图）
+    bool BeginR2Draw(bool global, double now)
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (!armed_ || state_ != State::LOST || r2_confirming_ || !r2_window_open_)
             return false;
-        if (global)
-        {
-            if (r2_global_attempts_ >= cfg_.r2_global_attempts)
-                return false;
-            ++r2_global_attempts_;
-            r2_stage_ = "r2_global";
-        }
-        else
-        {
-            if (r2_local_attempts_ >= cfg_.r2_local_attempts + r2_local_grant_)
-                return false;
-            ++r2_local_attempts_;
-            r2_stage_ = "r2_local";
-        }
+        ++r2_draws_;
+        r2_stage_ = global ? "r2_global" : "r2_local";
         last_r2_t_ = now;
         last_r2_reason_ = "running";
         return true;
     }
 
-    /// @brief 一次 R2 尝试失败（任一配准级被拒/超时）：清阶段，保持 LOST 等下一次
+    /// @brief 一次 R2 抽取失败（任一配准级被拒/超时）：清阶段，窗口内继续重抽
     void OnR2AttemptFailed(const std::string &reason)
     {
         std::lock_guard<std::mutex> lk(mu_);
-        r2_stage_ = "none";
+        r2_stage_ = r2_window_open_ ? "r2_window" : "none";
         last_r2_reason_ = reason;
+    }
+
+    /// @brief 本回合窗口累计抽取次数（日志/取证用，只记录不做预算）
+    int R2DrawCount()
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        return r2_draws_;
     }
 
     /// @brief R2 提交成功：LOST → DEGRADED 并进入确认窗
@@ -739,8 +852,8 @@ public:
     /// @brief R3 准入（plan §5.6 / §6.5）
     ///
     /// R3 = 清 FAST-LIO 局部图 + IMU 重初始化，不动位姿。只在「LIO 自身发散、
-    /// 改 map_T_odom 也没用」时用；必须已经证明 R1 无效、R2 局部预算用尽
-    /// （阶梯 R1 → R2_local×2 → R3 → R2_local×1 → R2_global×1 → R4）。
+    /// 改 map_T_odom 也没用」时用；须 R1 已试过、R2 窗口已用尽
+    /// （阶梯 R1 → R2 窗口 → R3 → R2 新窗口 → R4）。
     R3Decision EvaluateR3(double now)
     {
         std::lock_guard<std::mutex> lk(mu_);
@@ -766,13 +879,19 @@ public:
             return deny("suppressed");
         if (r2_confirming_)
             return deny("confirming");
+        // R3 重锚后的确认宽限：同 EvaluateR2，先让主线 ICP 自证。
+        if (ReanchorConfirmLocked(now))
+            return deny("reanchor_confirm");
         if (!has_odom_ || now - last_odom_t_ > cfg_.r1_odom_fresh_s)
             return deny("odom_stale");
         if (!still_)
             return deny("not_still");
         if (!has_good_)
             return deny("no_last_good");
-        if (now - good_t_ > cfg_.r3_max_age_s)
+        // 龄期按「进 LOST 那一刻」量：R2 整窗（15 s）先跑，若按 now 量，
+        // 窗口到点时 last_good 必然超过 10 s，R3 永远轮不到。这里问的是
+        // 「掉锁时锚还新不新」，与在 LOST 里站了多久无关。
+        if (state_since_ - good_t_ > cfg_.r3_max_age_s)
             return deny("last_good_stale");
         if (r3_attempts_ >= cfg_.r3_max_attempts)
             return deny("attempts_exhausted");
@@ -783,12 +902,10 @@ public:
         // 别的恢复已改版本）；单纯「现在不静止/odom 不新鲜」不算，等它。
         if (cfg_.r1_enable && !r1_tried_)
             return deny("r1_not_tried");
-        // R2 局部预算须先用尽（R2_local×2 在 R3 之前）
-        if (r2_local_attempts_ < cfg_.r2_local_attempts)
-            return deny("r2_local_pending");
-        // 全局预算未动：R3 只插在局部之后、全局之前
-        if (r2_global_attempts_ >= cfg_.r2_global_attempts)
-            return deny("global_exhausted");
+        // R2 窗口须先到点（R2 整窗在 R3 之前）；R2 关闭时不需要等
+        if (cfg_.r2_enable &&
+            (!r2_window_open_ || now <= r2_window_deadline_))
+            return deny("r2_window_pending");
 
         d.ok = true;
         d.reason = "ok";
@@ -796,7 +913,7 @@ public:
         return d;
     }
 
-    /// @brief 扣一次 R3 预算并置阶段；成功复位后授予 1 次额外 R2 local
+    /// @brief 扣一次 R3 预算并置阶段；关闭本回合的 R2 窗口
     bool BeginR3Attempt(double now)
     {
         std::lock_guard<std::mutex> lk(mu_);
@@ -809,8 +926,9 @@ public:
         ++r3_attempts_;
         last_r3_t_ = now;
         last_r3_reason_ = "running";
+        r3_reanchored_ = false;
+        reanchor_confirm_until_ = -1e9;
         r2_stage_ = "r3";
-        ++r2_local_grant_; // R3 后紧跟的一次 R2 local 不计入原局部预算
         return true;
     }
 
@@ -820,7 +938,12 @@ public:
         std::lock_guard<std::mutex> lk(mu_);
         suppress_until_ = now + cfg_.suppress_after_reset_s;
         r2_stage_ = "none";
-        last_r3_reason_ = "committed";
+        // 清图后给一个新的 R2 窗口：抑制窗过后可立即对整图重定位
+        r2_window_open_ = false;
+        r2_window_start_ = 0.0;
+        r2_window_deadline_ = 0.0;
+        r2_draws_ = 0;
+        last_r3_reason_ = r3_reanchored_ ? "reanchored" : "committed";
         reject_streak_ = 0;
         accept_streak_ = 0;
         fast_retry_count_ = 0;
@@ -828,6 +951,55 @@ public:
         jump_hist_.clear();
         phys_hist_.clear();
         last_data_t_ = now;
+    }
+
+    /// @brief R3 重锚提交：last_good 刷新为重锚后的位姿，并开主 ICP 确认宽限
+    ///
+    /// 与 OnRecoveryCommitted 的区别：不扣 R1 预算（r1_attempts_），也不置
+    /// r2_committed_——重锚是「借 R3 的资格把地图锚拉回可信点」，不是 R1 的静止回滚。
+    /// 重锚后的 last_good 就是当前提交位姿，R1 即便再跑也只是几何 no-op，故直接
+    /// 记 r1_tried_ = true（维持 R3 阶梯语义，避免 r1_not_tried 把后续判据挡死）。
+    void OnR3ReanchorCommitted(const Eigen::Matrix4d &map_T_base,
+                               const Eigen::Matrix4d &odom_T_base,
+                               uint64_t new_pose_version, double now)
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        good_map_T_base_ = map_T_base;
+        good_odom_T_base_ = odom_T_base;
+        good_t_ = now;
+        good_version_ = new_pose_version;
+        has_good_ = true;
+        r1_tried_ = true;
+        r3_reanchored_ = true;
+        reject_streak_ = 0;
+        accept_streak_ = 0;
+        fast_retry_count_ = 0;
+        last_rejected_ = false;
+        // 重锚本身就是一次「锚已确认」：刷新 last_accept，避免状态若处于 DEGRADED
+        // 时被 10 s 无接受立即打回 LOST，白费确认宽限。
+        last_accept_t_ = now;
+        if (has_odom_)
+        {
+            ref_x_ = last_odom_x_;
+            ref_y_ = last_odom_y_;
+            ref_yaw_ = last_odom_yaw_;
+            has_ref_ = true;
+        }
+        travel_since_ref_ = 0.0;
+        if (cfg_.r3_reanchor_confirm_s > 0.0)
+            reanchor_confirm_until_ = now + cfg_.r3_reanchor_confirm_s;
+        last_r3_reason_ = "reanchored";
+    }
+
+    /// @brief last_good 快照（R3 重锚在服务成功后读取）
+    LastGood GetLastGood() const
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        LastGood g;
+        g.valid = has_good_;
+        g.map_T_base = good_map_T_base_;
+        g.t = good_t_;
+        return g;
     }
 
     /// @brief R3 服务被拒/超时：记失败，预算不退（避免反复打 LIO）
@@ -923,6 +1095,12 @@ public:
         s.odom_phys_thr_m = PhysThresholdLocked();
         s.odom_speed_mps = OdomSpeedLocked(now);
         s.still = still_;
+        s.still_odom = still_odom_;
+        s.still_cmd = still_cmd_;
+        s.still_hold = still_hold_;
+        s.hold_applied = hold_applied_;
+        s.hold_ack_age_s = hold_applied_ ? (now - hold_ack_t_) : -1.0;
+        s.cmd_quiet_s = has_cmd_ ? (now - last_nonzero_cmd_t_) : -1.0;
 
         s.loc_initialized = loc_initialized;
         // 未 arm（尚未开始 ICP 采样）时没有数据新鲜度可言，报 false 而不是假装健康
@@ -940,8 +1118,10 @@ public:
 
         s.r2_enabled = cfg_.recovery_enable && cfg_.r2_enable;
         s.recovery_stage = r2_stage_;
-        s.r2_local_attempts = r2_local_attempts_;
-        s.r2_global_attempts = r2_global_attempts_;
+        s.r2_window_open = r2_window_open_;
+        s.r2_window_remaining_s =
+            (r2_window_open_ && now < r2_window_deadline_) ? (r2_window_deadline_ - now) : -1.0;
+        s.r2_draws = r2_draws_;
         s.r2_confirm_remaining_s = r2_confirming_ ? std::max(0.0, r2_confirm_deadline_ - now) : -1.0;
         s.r2_block_reason = last_r2_reason_;
 
@@ -951,6 +1131,9 @@ public:
         s.r3_block_reason = last_r3_reason_;
         s.reset_suppressed = SuppressedLocked(now);
         s.reset_suppress_remaining_s = SuppressedLocked(now) ? (suppress_until_ - now) : -1.0;
+        s.r3_reanchored = r3_reanchored_;
+        s.r3_reanchor_confirm_remaining_s =
+            ReanchorConfirmLocked(now) ? (reanchor_confirm_until_ - now) : -1.0;
 
         s.map_T_base_x = last_map_x_;
         s.map_T_base_y = last_map_y_;
@@ -1030,6 +1213,12 @@ private:
 
     bool SuppressedLocked(double now) const { return now < suppress_until_; }
 
+    /// @brief R3 重锚后的主 ICP 确认宽限（窗内 R2/R3 让位）
+    bool ReanchorConfirmLocked(double now) const
+    {
+        return cfg_.r3_reanchor_confirm_s > 0.0 && now < reanchor_confirm_until_;
+    }
+
     bool InnovationOkLocked(double m, double deg) const
     {
         if (cfg_.ok_innovation_max_m > 0.0 && m > cfg_.ok_innovation_max_m)
@@ -1084,6 +1273,27 @@ private:
             if (now - s.t <= window)
                 ++n;
         return n;
+    }
+
+    /// @brief Δ4 cmd 静止支路：持续零指令 ≥static_cmd_hold_s 且 odom 新鲜
+    /// odom 新鲜度沿用 r1_odom_fresh_s：指令和里程计都活着才算「静止可判」，
+    /// 否则 odom 死链会把 still_cmd 永久点亮，恢复在没有位姿流的情况下启动。
+    bool StillCmdLocked(double now) const
+    {
+        if (!cfg_.static_cmd_enable || !has_cmd_)
+            return false;
+        if (!has_odom_ || now - last_odom_t_ > cfg_.r1_odom_fresh_s)
+            return false;
+        return (now - last_nonzero_cmd_t_) >= cfg_.static_cmd_hold_s;
+    }
+
+    /// @brief 桥锁回执支路：回执为真且持续刷新（桥活着）
+    /// 回执由 /loc_stop_applied 以约 20 Hz 推送；停发超过 hold_fresh_s 即作废，
+    /// 死链不会点亮静止。桥未升级时 hold_ack_t_ 恒为 -1e9，该支路恒 false。
+    bool HoldStillLocked(double now) const
+    {
+        return cfg_.hold_still_enable && hold_applied_ &&
+               now - hold_ack_t_ <= cfg_.hold_fresh_s;
     }
 
     /// @brief 1.0 s 窗净位移 / 跨度；样本跨度不足 0.8 s 返回 -1
@@ -1163,6 +1373,15 @@ private:
     int fast_retry_count_ = 0;
     bool last_rejected_ = false;
     bool still_ = false;
+    bool still_odom_ = false;
+    bool still_cmd_ = false;
+    bool still_hold_ = false;
+    // 桥锁回执（外部通道历史，跨 arm 保留；-1e9 = 从未收到，支路恒 false）
+    bool hold_applied_ = false;
+    double hold_ack_t_ = -1e9;
+    // /cmd_vel 通道历史（跨 arm 保留；-1e9 保证首条消息前不会误判静默）
+    bool has_cmd_ = false;
+    double last_nonzero_cmd_t_ = -1e9;
 
     std::deque<IcpSample> samples_;
     std::deque<OdomSample> odom_hist_;
@@ -1195,9 +1414,11 @@ private:
     // 不提交，R3 会被永久挡死。
     bool r1_tried_ = false;
 
-    // R2：局部/全局预算、阶段与确认窗
-    int r2_local_attempts_ = 0;
-    int r2_global_attempts_ = 0;
+    // R2：单窗口（每 LOST 回合一次）、阶段与确认窗
+    bool r2_window_open_ = false;   // 本回合窗口是否已开（到点即止，不重开）
+    double r2_window_start_ = 0.0;
+    double r2_window_deadline_ = 0.0;
+    int r2_draws_ = 0;
     double last_r2_t_ = -1e9;
     std::string r2_stage_ = "none";
     std::string last_r2_reason_ = "not_evaluated";
@@ -1210,10 +1431,13 @@ private:
     // 时清除——即 R2 提交的位姿一旦成为「本回合的地图锚」，本回合不再用 R1。
     bool r2_committed_ = false;
 
+    // 新回合（OK/Arm/ForceOk）：窗口清零，可再开一次
     void ResetR2Locked()
     {
-        r2_local_attempts_ = 0;
-        r2_global_attempts_ = 0;
+        r2_window_open_ = false;
+        r2_window_start_ = 0.0;
+        r2_window_deadline_ = 0.0;
+        r2_draws_ = 0;
         last_r2_t_ = -1e9;
         r2_stage_ = "none";
         last_r2_reason_ = "not_evaluated";
@@ -1222,20 +1446,23 @@ private:
         r2_confirm_failed_ = false;
     }
 
-    // R3：清图复位预算、抑制窗与「R3 后额外一次 R2 local」授权
+    // R3：清图复位预算与抑制窗
     int r3_attempts_ = 0;
     double last_r3_t_ = -1e9;
     std::string last_r3_reason_ = "not_evaluated";
-    int r2_local_grant_ = 0;
     double suppress_until_ = -1e9;
+    // R3 重锚（本次尝试是否重锚 + 主 ICP 确认宽限截止）
+    bool r3_reanchored_ = false;
+    double reanchor_confirm_until_ = -1e9;
 
     void ResetR3Locked()
     {
         r3_attempts_ = 0;
         last_r3_t_ = -1e9;
         last_r3_reason_ = "not_evaluated";
-        r2_local_grant_ = 0;
         suppress_until_ = -1e9;
+        r3_reanchored_ = false;
+        reanchor_confirm_until_ = -1e9;
     }
 
     // map 系输出（仅状态上报用，不参与判定）

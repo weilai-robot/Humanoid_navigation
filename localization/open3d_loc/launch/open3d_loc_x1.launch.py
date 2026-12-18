@@ -45,6 +45,17 @@ def generate_launch_description():
         'loc_debug_enable', 'false',
         '订阅 /loc/debug/corrupt_pose 注入定位偏差（仅演练用）'
     )
+    # R1/R2 子开关：默认 true = 生产行为不变。仅演练 D5（单测 R3）时关掉，
+    # 让梯子直接落到 R3；节点侧参数名为 loc_recovery_r1_enable /
+    # loc_recovery_r2_enable（loc_health.hpp cfg_），此前 launch 未透传。
+    loc_recovery_r1_enable_arg = _bool_arg(
+        'loc_recovery_r1_enable', 'true',
+        'R1 里程回滚开子开关（默认 true；仅 R3 演练时置 false）'
+    )
+    loc_recovery_r2_enable_arg = _bool_arg(
+        'loc_recovery_r2_enable', 'true',
+        'R2 重定位开子开关（默认 true；仅 R3 演练时置 false）'
+    )
     loc_incident_dir_arg = _str_arg(
         'loc_incident_dir', '',
         '事件 JSON 目录；空 ⇒ $HOME/.ros/loc_incidents'
@@ -132,6 +143,10 @@ def generate_launch_description():
                     LaunchConfiguration('loc_recovery_enable'), value_type=bool),
                 'loc_debug_enable': ParameterValue(
                     LaunchConfiguration('loc_debug_enable'), value_type=bool),
+                'loc_recovery_r1_enable': ParameterValue(
+                    LaunchConfiguration('loc_recovery_r1_enable'), value_type=bool),
+                'loc_recovery_r2_enable': ParameterValue(
+                    LaunchConfiguration('loc_recovery_r2_enable'), value_type=bool),
                 'loc_incident_dir': ParameterValue(
                     LaunchConfiguration('loc_incident_dir'), value_type=str),
             }
@@ -164,6 +179,8 @@ def generate_launch_description():
         loc_health_enable_arg,
         loc_recovery_enable_arg,
         loc_debug_enable_arg,
+        loc_recovery_r1_enable_arg,
+        loc_recovery_r2_enable_arg,
         loc_incident_dir_arg,
         # static_tf_camera_init2odom,
         # static_tf_imulink2baselink,
