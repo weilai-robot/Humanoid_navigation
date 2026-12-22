@@ -1292,3 +1292,348 @@ TEST(R3, ResetOnOk)
     EXPECT_EQ(s.r2_draws, 0);
     EXPECT_FALSE(h.BeginR3Attempt(t + 15.6));
 }
+
+// ===========================================================================
+// Δ4 桥侧锁零回执（/loc_stop_applied -> still_hold）
+// ===========================================================================
+
+// 幽灵 odom + nav2 仍在发非零指令（still_odom=false && still_cmd=false）时，
+// 新鲜的桥侧锁零回执应独立点亮 still_hold 与 still，放行依赖静止的恢复准入。
+TEST(StillHold, FreshAckUnlocksDespiteGhostOdomAndActiveCmd)
+{
+    HealthMonitor h;
+    Config cfg = R2Cfg();
+    cfg.hold_still_enable = true;
+    cfg.hold_fresh_s = 1.0;
+    h.Configure(cfg);
+    h.Arm(0.0);
+
+    for (int i = 0; i < 15; ++i)
+    {
+        const double t = 0.1 * i;
+        h.OnCmd(0.25, 0.0, t);
+        h.OnOdom(0.3 * t, 0.0, 0.0, 0.3 * t, 0.0, 0.0, t);
+    }
+    Snapshot s = h.Get(1.4, true, 1);
+    EXPECT_FALSE(s.still_odom);
+    EXPECT_FALSE(s.still_cmd);
+    EXPECT_FALSE(s.still_hold);
+    EXPECT_FALSE(s.still);
+
+    h.SetHoldApplied(true, 1.45);
+    s = h.Get(1.5, true, 1);
+    EXPECT_TRUE(s.hold_applied);
+    EXPECT_NEAR(s.hold_ack_age_s, 0.05, 1e-9);
+    EXPECT_TRUE(s.still_hold);
+    EXPECT_TRUE(s.still);
+}
+
+// 回执停发超过 hold_fresh_s（桥进程失活）时，still_hold 必须自动失效。
+TEST(StillHold, StaleAckExpiresAndBlocks)
+{
+    HealthMonitor h;
+    Config cfg = R2Cfg();
+    cfg.hold_still_enable = true;
+    cfg.hold_fresh_s = 1.0;
+    h.Configure(cfg);
+    h.Arm(0.0);
+
+    for (int i = 0; i < 12; ++i)
+    {
+        const double t = 0.1 * i;
+        h.OnCmd(0.2, 0.0, t);
+        h.OnOdom(0.3 * t, 0.0, 0.0, 0.3 * t, 0.0, 0.0, t);
+    }
+    h.SetHoldApplied(true, 1.1);
+    EXPECT_TRUE(h.Get(1.1, true, 1).still_hold);
+
+    h.OnOdom(0.7, 0.0, 0.0, 0.7, 0.0, 0.0, 2.3);
+    const Snapshot s = h.Get(2.3, true, 1);
+    EXPECT_TRUE(s.hold_applied);
+    EXPECT_GT(s.hold_ack_age_s, 1.0);
+    EXPECT_FALSE(s.still_hold);
+    EXPECT_FALSE(s.still);
+}
+
+// 显式收到 false 立即清除锁零回执静止支路。
+TEST(StillHold, ExplicitFalseClearsHold)
+{
+    HealthMonitor h;
+    Config cfg = R2Cfg();
+    cfg.hold_still_enable = true;
+    cfg.hold_fresh_s = 1.0;
+    h.Configure(cfg);
+    h.Arm(0.0);
+
+    h.SetHoldApplied(true, 1.0);
+    EXPECT_TRUE(h.Get(1.0, true, 1).still_hold);
+
+    h.SetHoldApplied(false, 1.1);
+    const Snapshot s = h.Get(1.1, true, 1);
+    EXPECT_FALSE(s.hold_applied);
+    EXPECT_LT(s.hold_ack_age_s, 0.0);
+    EXPECT_FALSE(s.still_hold);
+    EXPECT_FALSE(s.still);
+}
+
+// hold_still_enable=false 时关闭该支路；健康总开关关闭时 SetHoldApplied 必须空转。
+TEST(StillHold, CfgDisableAndMonitorDisableInert)
+{
+    {
+        HealthMonitor h;
+        Config cfg = R2Cfg();
+        cfg.hold_still_enable = false;
+        h.Configure(cfg);
+        h.Arm(0.0);
+        h.SetHoldApplied(true, 1.0);
+        const Snapshot s = h.Get(1.0, true, 1);
+        EXPECT_TRUE(s.hold_applied);
+        EXPECT_FALSE(s.still_hold);
+        EXPECT_FALSE(s.still);
+    }
+    {
+        HealthMonitor h;
+        Config cfg = R2Cfg();
+        cfg.enable = false;
+        h.Configure(cfg);
+        h.Arm(0.0);
+        h.SetHoldApplied(true, 1.0);
+        const Snapshot s = h.Get(1.0, true, 1);
+        EXPECT_FALSE(s.hold_applied);
+        EXPECT_FALSE(s.still_hold);
+        EXPECT_FALSE(s.still);
+    }
+}
+
+// ===========================================================================
+// Δ4 R3 重锚提交与主 ICP 确认宽限
+// ===========================================================================
+
+// R3 重锚提交后：刷新 last_good、不扣 R1 预算、开确认宽限窗内挡住 R2/R3（reanchor_confirm），
+// 宽限窗过后若仍 LOST，新 R2 窗口才允许接管。
+TEST(R3Reanchor, ReanchorOpensConfirmGraceThenAllowsR2)
+{
+    HealthMonitor h;
+    Config cfg = R2Cfg();
+    cfg.suppress_after_reset_s = 2.0;
+    cfg.r3_reanchor_confirm_s = 5.0;
+    h.Configure(cfg);
+
+    const Eigen::Matrix4d odom = PoseXY(1.0, 2.0, 0.0);
+    const Eigen::Matrix4d map_good = PoseXY(5.0, -1.0, 0.2);
+    double t = 0.0;
+    PrepareR3Ready(h, t, odom);
+    h.OnAcceptedPose(map_good, odom, 1, t);
+    const LastGood g0 = h.GetLastGood();
+    ASSERT_TRUE(g0.valid);
+    EXPECT_NEAR(g0.map_T_base(0, 3), 5.0, 1e-9);
+    EXPECT_NEAR(g0.map_T_base(1, 3), -1.0, 1e-9);
+
+    ASSERT_TRUE(h.EvaluateR1(odom, 1, t).ok);
+    ExpireR2Window(h, odom, t);
+    ASSERT_TRUE(h.EvaluateR3(t + 15.3).ok);
+    ASSERT_TRUE(h.BeginR3Attempt(t + 15.3));
+
+    const Eigen::Matrix4d odom_post = PoseXY(0.0, 0.0, 0.0);
+    h.OnR3ReanchorCommitted(map_good, odom_post, 2, t + 15.3);
+    h.OnR3Committed(t + 15.3);
+
+    // 1) 抑制窗内（t+15.3 .. t+17.3）：R2 返回 suppressed
+    Snapshot s = h.Get(t + 16.0, true, 2);
+    EXPECT_TRUE(s.r3_reanchored);
+    EXPECT_EQ(s.r1_attempts, 0);
+    EXPECT_EQ(s.r3_block_reason, "reanchored");
+    EXPECT_TRUE(s.reset_suppressed);
+    EXPECT_NEAR(s.r3_reanchor_confirm_remaining_s, 4.3, 1e-9);
+    EXPECT_EQ(h.EvaluateR2(t + 16.0).reason, "suppressed");
+
+    // 2) 抑制窗已过、确认宽限窗内（t+17.3 .. t+20.3）：R2/R3 被 reanchor_confirm 挡住
+    FeedStill(h, odom_post, t + 17.4, 12); // 到 t + 18.5
+    s = h.Get(t + 18.5, true, 2);
+    EXPECT_FALSE(s.reset_suppressed);
+    EXPECT_NEAR(s.r3_reanchor_confirm_remaining_s, 1.8, 1e-9);
+    EXPECT_EQ(h.EvaluateR2(t + 18.5).reason, "reanchor_confirm");
+    EXPECT_EQ(h.EvaluateR3(t + 18.5).reason, "reanchor_confirm");
+
+    // 3) 确认宽限窗过后（> t+20.3）仍处于 LOST：允许开启新 R2 窗口，R3 预算已用尽
+    FeedStill(h, odom_post, t + 19.6, 10); // 到 t + 20.5
+    s = h.Get(t + 20.5, true, 2);
+    EXPECT_LT(s.r3_reanchor_confirm_remaining_s, 0.0);
+    const R2Decision d2 = h.EvaluateR2(t + 20.5);
+    ASSERT_TRUE(d2.ok) << d2.reason;
+    EXPECT_EQ(d2.reason, "ok");
+    EXPECT_EQ(h.EvaluateR3(t + 20.5).reason, "attempts_exhausted");
+}
+
+// ===========================================================================
+// 差分验收矩阵（Stream A）：默认关闭 / 仅健康 / 健康+恢复 三模式同轨对照
+// ===========================================================================
+
+namespace
+{
+Config MakeModeCfg(bool health_enable, bool recovery_enable)
+{
+    Config cfg = MakeCfg();
+    cfg.enable = health_enable;
+    cfg.recovery_enable = recovery_enable;
+    cfg.r1_enable = true;
+    cfg.r2_enable = true;
+    cfg.r3_enable = true;
+    return cfg;
+}
+} // namespace
+
+// 健康轨迹三模式对照：匀速行走 + 驻停，三模式均须 0 误触发、0 恢复、ICP 节拍不变。
+TEST(DifferentialAcceptance, HealthyTrajectoryThreeModes)
+{
+    const Config cfgs[3] = {
+        MakeModeCfg(false, false), // Mode 0: 默认关闭
+        MakeModeCfg(true, false),  // Mode 1: 仅健康
+        MakeModeCfg(true, true),   // Mode 2: 健康 + 恢复
+    };
+
+    for (int mode = 0; mode < 3; ++mode)
+    {
+        HealthMonitor h;
+        h.Configure(cfgs[mode]);
+        h.Arm(0.0);
+
+        for (int i = 0; i <= 100; ++i)
+        {
+            const double t = 0.1 * i;
+            const double x = 0.30 * t;
+            const Eigen::Matrix4d odom = PoseXY(x, 0.0, 0.0);
+            h.OnCmd(0.30, 0.0, t);
+            h.OnOdom(x, 0.0, 0.0, x, 0.0, 0.0, t);
+            if (i % 4 == 0)
+            {
+                h.OnAttempt(true, 0.96, 0.02, 0.3, t);
+                h.OnAcceptedPose(odom, odom, static_cast<uint64_t>(i / 4 + 1), t);
+            }
+            if (i % 5 == 0)
+                h.Evaluate(t);
+            EXPECT_DOUBLE_EQ(h.PeriodHint(2.5), 2.5) << "mode=" << mode << " t=" << t;
+        }
+        for (int i = 101; i <= 150; ++i)
+        {
+            const double t = 0.1 * i;
+            const Eigen::Matrix4d odom = PoseXY(3.0, 0.0, 0.0);
+            h.OnCmd(0.0, 0.0, t);
+            h.OnOdom(3.0, 0.0, 0.0, 3.0, 0.0, 0.0, t);
+            if (i % 4 == 0)
+            {
+                h.OnAttempt(true, 0.97, 0.01, 0.1, t);
+                h.OnAcceptedPose(odom, odom, static_cast<uint64_t>(i / 4 + 1), t);
+            }
+            if (i % 5 == 0)
+                h.Evaluate(t);
+        }
+
+        const Snapshot s = h.Get(15.0, true, 38);
+        EXPECT_EQ(s.state, State::OK) << "mode=" << mode;
+        EXPECT_TRUE(h.DrainTransitions().empty()) << "mode=" << mode;
+        EXPECT_FALSE(h.EvaluateR1(PoseXY(3.0, 0.0, 0.0), 38, 15.0).ok) << "mode=" << mode;
+        EXPECT_FALSE(h.EvaluateR2(15.0).ok) << "mode=" << mode;
+        EXPECT_FALSE(h.EvaluateR3(15.0).ok) << "mode=" << mode;
+        EXPECT_EQ(s.r1_attempts, 0) << "mode=" << mode;
+        EXPECT_EQ(s.r2_draws, 0) << "mode=" << mode;
+        EXPECT_EQ(s.r3_attempts, 0) << "mode=" << mode;
+    }
+}
+
+// 故障轨迹三模式对照：连续 ICP 拒收进入 DEGRADED -> LOST。
+TEST(DifferentialAcceptance, FaultTrajectoryThreeModes)
+{
+    const Eigen::Matrix4d odom = PoseXY(2.0, 1.0, 0.0);
+
+    auto run_until_lost = [&](HealthMonitor &h) {
+        h.Arm(0.0);
+        FeedStill(h, odom, 0.0, 12); // 0.0 .. 1.1 s 静止
+        h.OnAcceptedPose(odom, odom, 1, 1.1);
+        h.OnAttempt(true, 0.96, 0.01, 0.1, 1.1);
+        for (int k = 1; k <= 4; ++k)
+        {
+            const double t_end = 1.1 + 0.5 * k;
+            for (int j = 1; j <= 5; ++j)
+            {
+                const double t_odom = 1.1 + 0.5 * (k - 1) + 0.1 * j;
+                h.OnOdom(2.0, 1.0, 0.0, 2.0, 1.0, 0.0, t_odom);
+            }
+            h.OnAttempt(false, 0.35, 1.5, 25.0, t_end);
+        }
+    };
+
+    // Mode 0: Default OFF
+    {
+        HealthMonitor h;
+        h.Configure(MakeModeCfg(false, false));
+        run_until_lost(h);
+        const Snapshot s = h.Get(3.1, true, 1);
+        EXPECT_EQ(s.state, State::OK);
+        EXPECT_TRUE(h.DrainTransitions().empty());
+        EXPECT_DOUBLE_EQ(h.PeriodHint(2.5), 2.5);
+        EXPECT_EQ(h.EvaluateR1(odom, 1, 3.1).reason, "disabled");
+        EXPECT_EQ(h.EvaluateR2(3.1).reason, "disabled");
+        EXPECT_EQ(h.EvaluateR3(3.1).reason, "disabled");
+    }
+
+    // Mode 1: Health-only
+    {
+        HealthMonitor h;
+        h.Configure(MakeModeCfg(true, false));
+        run_until_lost(h);
+        const Snapshot s = h.Get(3.1, true, 1);
+        EXPECT_EQ(s.state, State::LOST);
+        const auto tr = h.DrainTransitions();
+        ASSERT_EQ(tr.size(), 2u);
+        EXPECT_EQ(tr[0].to, State::DEGRADED);
+        EXPECT_EQ(tr[1].to, State::LOST);
+        EXPECT_FALSE(s.recovering);
+        EXPECT_EQ(h.EvaluateR1(odom, 1, 3.1).reason, "recovery_disabled");
+        EXPECT_EQ(h.EvaluateR2(3.1).reason, "recovery_disabled");
+        EXPECT_EQ(h.EvaluateR3(3.1).reason, "recovery_disabled");
+    }
+
+    // Mode 2: Health + Recovery
+    {
+        HealthMonitor h;
+        h.Configure(MakeModeCfg(true, true));
+        run_until_lost(h);
+        const Snapshot s = h.Get(3.1, true, 1);
+        EXPECT_EQ(s.state, State::LOST);
+        EXPECT_TRUE(s.recovering);
+        EXPECT_TRUE(h.EvaluateR1(odom, 1, 3.1).ok);
+        EXPECT_TRUE(h.EvaluateR2(3.1).ok);
+    }
+}
+
+// 默认关闭路径全入口空转校验（含 Δ4 新增 OnCmd / SetHoldApplied）。
+TEST(DifferentialAcceptance, DefaultOffInertAcrossAllDelta4Inputs)
+{
+    HealthMonitor h;
+    h.Configure(MakeModeCfg(false, false));
+    h.Arm(0.0);
+
+    for (int i = 0; i < 40; ++i)
+    {
+        const double t = 0.1 * i;
+        h.OnCmd(0.0, 0.0, t);
+        h.SetHoldApplied(true, t);
+        h.OnOdom(2.0 * t, 0.0, 0.0, 2.0 * t, 0.0, 0.0, t);
+        h.OnAttempt(false, 0.10, 5.0, 90.0, t);
+        h.Evaluate(t);
+    }
+
+    const Snapshot s = h.Get(4.0, true, 1);
+    EXPECT_FALSE(s.enabled);
+    EXPECT_EQ(s.state, State::OK);
+    EXPECT_FALSE(s.still);
+    EXPECT_FALSE(s.still_odom);
+    EXPECT_FALSE(s.still_cmd);
+    EXPECT_FALSE(s.still_hold);
+    EXPECT_FALSE(s.hold_applied);
+    EXPECT_LT(s.cmd_quiet_s, 0.0);
+    EXPECT_EQ(s.reject_streak, 0);
+    EXPECT_DOUBLE_EQ(h.PeriodHint(2.5), 2.5);
+    EXPECT_TRUE(h.DrainTransitions().empty());
+}
