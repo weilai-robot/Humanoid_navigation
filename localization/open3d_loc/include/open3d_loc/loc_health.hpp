@@ -138,6 +138,15 @@ struct Config
     // innovation 闸开）用连续接受自证重锚是否成立；否则 R2 会立刻开新窗抢拍，
     // 把「重锚正确」判成失败（2026-12-17 D6：R3 后第二个窗再失败 = 永久 LOST）。
     double r3_reanchor_confirm_s = 5.0;
+
+    // P1：R2 大幅纠偏后的静止窗主动清图（打断「漂一次→重影墙→越漂越密」正反馈）。
+    // 判定口径：单次 R2 提交对 map_T_base 的纠偏量（非单位时间速度）≥ 阈值，说明
+    // FastLIO 局部图已写入大偏移重影；仅置待清图标志，不打断行进，待回到 OK 且
+    // 物理停稳（still_odom 且无活跃速度指令）时再触发一次 0.2 s 归零清图。
+    bool r2_clean_reset_enable = true;
+    double r2_clean_reset_trans_m = 1.0;
+    double r2_clean_reset_yaw_deg = 15.0;
+    double r2_clean_reset_cooldown_s = 30.0;
     // 桥侧锁零回执作为独立静止证据（与 odom / cmd 支路 OR）。
     // 作用：LOST 期间导航仍在发速度（cmd 支路不成立），odom 发散（odom 支路不成立），
     // 但执行层已按零目标刹停——回执是第三条证据；桥未升级（无回执）时该支路恒 false，
@@ -233,6 +242,8 @@ struct Snapshot
     double reset_suppress_remaining_s = -1.0;
     bool r3_reanchored = false;               // 本次 R3 是否成功重锚（否则只清图）
     double r3_reanchor_confirm_remaining_s = -1.0;
+    bool pending_clean_reset = false;         // R2 大幅纠偏后等待静止窗清图
+    int clean_reset_count = 0;                // 本会话已执行的主动清图次数
 
     double map_T_base_x = 0.0;
     double map_T_base_y = 0.0;
@@ -313,6 +324,9 @@ public:
         last_r1_t_ = -1e9;
         last_r1_reason_ = "not_evaluated";
         r2_committed_ = false;
+        pending_clean_reset_ = false;
+        clean_reset_count_ = 0;
+        last_clean_reset_t_ = -1e9;
         ResetR2Locked();
         ResetR3Locked();
         samples_.clear();
@@ -346,6 +360,7 @@ public:
         last_r1_t_ = -1e9;
         last_r1_reason_ = "not_evaluated";
         r2_committed_ = false;
+        pending_clean_reset_ = false;
         ResetR2Locked();
         ResetR3Locked();
         has_ref_ = false; // 下一次 odom 重设 travel 基准
@@ -792,7 +807,8 @@ public:
     /// 之后按「不确认、不回滚」升级（量程交给 R4/R3），避免把错误候选钉死。
     void OnR2Committed(const Eigen::Matrix4d &map_T_base,
                        const Eigen::Matrix4d &odom_T_base,
-                       uint64_t new_pose_version, double now)
+                       uint64_t new_pose_version, double now,
+                       double corr_m = 0.0, double corr_deg = 0.0)
     {
         std::lock_guard<std::mutex> lk(mu_);
         good_map_T_base_ = map_T_base;
@@ -822,6 +838,13 @@ public:
         last_r2_reason_ = "committed";
         // 本回合的地图锚已由 R2 给出：此后 R1 只做几何 no-op（见 EvaluateR1 after_r2）
         r2_committed_ = true;
+        // P1：R2 纠偏幅度超阈 ⇒ FastLIO 局部图已有重影，登记「回 OK 停稳后清图」
+        if (cfg_.r2_clean_reset_enable &&
+            (corr_m >= cfg_.r2_clean_reset_trans_m ||
+             std::fabs(corr_deg) >= cfg_.r2_clean_reset_yaw_deg))
+        {
+            pending_clean_reset_ = true;
+        }
         EnterLocked(State::DEGRADED, "r2_commit", now);
     }
 
@@ -932,7 +955,7 @@ public:
         return true;
     }
 
-    /// @brief R3 复位成功：开抑制窗、清窗口内流水，状态不动（等新扫描重新判定）
+    /// @brief R3 复位成功：开抑制窗、清窗口与 odom 历史（防归零坐标跳变污染滑窗）
     void OnR3Committed(double now)
     {
         std::lock_guard<std::mutex> lk(mu_);
@@ -948,9 +971,89 @@ public:
         accept_streak_ = 0;
         fast_retry_count_ = 0;
         last_rejected_ = false;
+        // 归零复位后 odom 坐标系回到原点：必须清空旧坐标滑窗，否则首帧 (0,0) 与旧
+        // (-326,-53) 差出 330 m，污染 odom_speed_mps / still_odom / odom_phys。
+        odom_hist_.clear();
         jump_hist_.clear();
         phys_hist_.clear();
+        has_odom_ = false;
+        has_ref_ = false;
+        travel_since_ref_ = 0.0;
+        still_odom_ = false;
+        still_ = still_cmd_ || still_hold_;
+        pending_clean_reset_ = false;
         last_data_t_ = now;
+    }
+
+    /// @brief P1 准入：R2 大幅纠偏回到 OK 且物理停稳时，允许执行一次 0.2 s 归零清图
+    R3Decision EvaluateCleanReset(double now) const
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        R3Decision d;
+        auto deny = [&](const char *r)
+        {
+            d.reason = r;
+            return d;
+        };
+        if (!cfg_.enable)
+            return deny("disabled");
+        if (!armed_)
+            return deny("unarmed");
+        if (!cfg_.recovery_enable)
+            return deny("recovery_disabled");
+        if (!cfg_.r3_enable || !cfg_.r2_clean_reset_enable)
+            return deny("clean_reset_disabled");
+        if (!pending_clean_reset_)
+            return deny("not_pending");
+        if (state_ != State::OK)
+            return deny("state_not_ok");
+        if (SuppressedLocked(now))
+            return deny("suppressed");
+        if (!has_odom_ || now - last_odom_t_ > cfg_.r1_odom_fresh_s)
+            return deny("odom_stale");
+        if (!still_odom_)
+            return deny("odom_not_still");
+        if (has_cmd_ && !still_cmd_)
+            return deny("cmd_active");
+        if (now - last_clean_reset_t_ < cfg_.r2_clean_reset_cooldown_s)
+            return deny("cooldown");
+        d.ok = true;
+        d.reason = "ok";
+        return d;
+    }
+
+    /// @brief P1 主动清图提交：清待清标志、开抑制窗、清 odom 滑窗、刷新 last_good（不扣 R3 预算）
+    void OnCleanResetCommitted(const Eigen::Matrix4d &map_T_base,
+                               const Eigen::Matrix4d &odom_T_base,
+                               uint64_t new_pose_version, double now)
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        pending_clean_reset_ = false;
+        ++clean_reset_count_;
+        last_clean_reset_t_ = now;
+        suppress_until_ = now + cfg_.suppress_after_reset_s;
+        good_map_T_base_ = map_T_base;
+        good_odom_T_base_ = odom_T_base;
+        good_t_ = now;
+        good_version_ = new_pose_version;
+        has_good_ = true;
+        last_accept_t_ = now;
+        last_data_t_ = now;
+        odom_hist_.clear();
+        jump_hist_.clear();
+        phys_hist_.clear();
+        has_odom_ = false;
+        has_ref_ = false;
+        travel_since_ref_ = 0.0;
+        still_odom_ = false;
+        still_ = still_cmd_ || still_hold_;
+    }
+
+    /// @brief P1 主动清图失败：记冷却时间避免每拍重打，保留 pending_clean_reset_ 待下次静止再试
+    void OnCleanResetFailed(double now)
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        last_clean_reset_t_ = now;
     }
 
     /// @brief R3 重锚提交：last_good 刷新为重锚后的位姿，并开主 ICP 确认宽限
@@ -1134,6 +1237,8 @@ public:
         s.r3_reanchored = r3_reanchored_;
         s.r3_reanchor_confirm_remaining_s =
             ReanchorConfirmLocked(now) ? (reanchor_confirm_until_ - now) : -1.0;
+        s.pending_clean_reset = pending_clean_reset_;
+        s.clean_reset_count = clean_reset_count_;
 
         s.map_T_base_x = last_map_x_;
         s.map_T_base_y = last_map_y_;
@@ -1454,6 +1559,11 @@ private:
     // R3 重锚（本次尝试是否重锚 + 主 ICP 确认宽限截止）
     bool r3_reanchored_ = false;
     double reanchor_confirm_until_ = -1e9;
+
+    // P1：R2 大幅纠偏后的静止窗主动清图状态
+    bool pending_clean_reset_ = false;
+    int clean_reset_count_ = 0;
+    double last_clean_reset_t_ = -1e9;
 
     void ResetR3Locked()
     {

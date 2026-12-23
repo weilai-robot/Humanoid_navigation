@@ -140,11 +140,17 @@ public:
     /// @return true = 已提交（本拍不再评估后续梯级）
     bool TryRecoveryR1(double now);
 
-    /// @brief R3：经 /fastlio/reset_pose 清 FAST-LIO 局部图 + IMU 重初始化
-    ///        （LIO 自身发散时改位姿无意义；复位后 suppress 窗内不迁移，
-    ///        窗过后由 R2 local ×1 用清图后的新扫描在精图上重新确认）
+    /// @brief R3：经 /fastlio/reset_pose 归零复位 FAST-LIO（pos/rot/vel/ba/bg/ikd-Tree）
+    ///        并同步时间戳闸门 + 原子重锚 map->odom（零旧包错配、零甩飞）
     /// @return true = 已发起一次 R3（成功或失败，本拍不再评估 R2）
     bool TryRecoveryR3(double now);
+
+    /// @brief P1：R2 大幅纠偏回到 OK 且物理停稳后，执行一次 0.2 s 归零清图（打断重影正反馈）
+    /// @return true = 已发起一次主动清图
+    bool TryCleanResetAfterR2(double now);
+
+    /// @brief 清空 /cloud_registered 滑动累积队列（防止归零复位后混入复位前旧坐标系点云）
+    void ClearScanBuffer();
 
     /// @brief R2：LOST 重定位窗口（粗 FPFH -> 粗 ICP 复核 -> 精 ICP 确认）
     ///        整窗背靠背重抽、主线 ICP 让位；窗口到点即止
@@ -183,7 +189,11 @@ public:
                             const std::string &reason,
                             uint64_t expected_version,
                             bool is_r2 = false,
-                            bool is_r3 = false);
+                            bool is_r3 = false,
+                            bool is_clean_reset = false,
+                            double r2_corr_m = 0.0,
+                            double r2_corr_deg = 0.0,
+                            double reset_barrier_stamp = -1e9);
 
     /// @brief 调试注错（仅 loc_debug_enable=true 时订阅）：向 odom2map 平移/偏航叠加偏移
     ///        消息 = [dx, dy, dyaw_deg]；不动 pose_version（R1 版本校验才能通过）
@@ -370,6 +380,8 @@ private:
     rclcpp::TimerBase::SharedPtr timer_loc_status_;
     /// @brief 位姿版本号：每次接受 ICP / 操作员重定位 +1（供事件取证对账）
     std::atomic<uint64_t> pose_version_{0};
+    /// @brief 归零复位时间戳闸门：复位成功后丢弃 stamp <= 该值的在途旧 /Odometry 与 /cloud_registered
+    std::atomic<double> reset_min_stamp_{-1e9};
 
     /// @brief 事件留证写入器（loc_health_enable=true 时启用；关闭时零写入）
     loc_incident::Writer incident_;
@@ -606,9 +618,13 @@ GloabalLocalization::GloabalLocalization() : Node("global_loc_node"),
     this->declare_parameter<int>("loc_recovery_r3_max_attempts", 1);
     this->declare_parameter<double>("loc_recovery_r3_min_interval_s", 5.0);
     this->declare_parameter<double>("loc_recovery_r3_timeout_s", 5.0);
-    // ---- R3 重锚 + 桥侧锁零（默认开；桥未升级时回执缺失，静止支路恒 false）----
+    // ---- R3 重锚 + P1 主动清图 + 桥侧锁零 ----
     this->declare_parameter<bool>("loc_recovery_r3_reanchor_enable", true);
     this->declare_parameter<double>("loc_recovery_r3_reanchor_confirm_s", 5.0);
+    this->declare_parameter<bool>("loc_recovery_r2_clean_reset_enable", true);
+    this->declare_parameter<double>("loc_recovery_r2_clean_reset_trans_m", 1.0);
+    this->declare_parameter<double>("loc_recovery_r2_clean_reset_yaw_deg", 15.0);
+    this->declare_parameter<double>("loc_recovery_r2_clean_reset_cooldown_s", 30.0);
     this->declare_parameter<bool>("loc_stop_enable", true);
     this->declare_parameter<double>("loc_stop_after_s", 3.0);
     this->declare_parameter<double>("loc_hold_fresh_s", 1.0);
@@ -671,6 +687,10 @@ GloabalLocalization::GloabalLocalization() : Node("global_loc_node"),
     this->get_parameter("loc_recovery_r3_timeout_s", loc_recovery_r3_timeout_s_);
     this->get_parameter("loc_recovery_r3_reanchor_enable", loc_recovery_r3_reanchor_enable_);
     this->get_parameter("loc_recovery_r3_reanchor_confirm_s", loc_recovery_r3_reanchor_confirm_s_);
+    this->get_parameter("loc_recovery_r2_clean_reset_enable", health_cfg.r2_clean_reset_enable);
+    this->get_parameter("loc_recovery_r2_clean_reset_trans_m", health_cfg.r2_clean_reset_trans_m);
+    this->get_parameter("loc_recovery_r2_clean_reset_yaw_deg", health_cfg.r2_clean_reset_yaw_deg);
+    this->get_parameter("loc_recovery_r2_clean_reset_cooldown_s", health_cfg.r2_clean_reset_cooldown_s);
     this->get_parameter("loc_stop_enable", loc_stop_enable_);
     this->get_parameter("loc_stop_after_s", loc_stop_after_s_);
     this->get_parameter("loc_hold_fresh_s", health_cfg.hold_fresh_s);
@@ -970,6 +990,11 @@ bool GloabalLocalization::GetTfTransformToMatrix(std::string frame_id, std::stri
 
 void GloabalLocalization::CallbackBaselink2Odom(const nav_msgs::msg::Odometry::SharedPtr baselink2odom)
 {
+    // 归零复位时间戳闸门：丢弃复位前在途的旧 /Odometry，防旧坐标撞上新 map_T_odom 甩飞
+    const double odom_stamp_s = rclcpp::Time(baselink2odom->header.stamp).seconds();
+    if (odom_stamp_s <= reset_min_stamp_.load())
+        return;
+
     auto odom_cbk_s = std::chrono::high_resolution_clock::now();
     lock_timestamp_.lock();
     timestamp_odom_ = baselink2odom->header.stamp;
@@ -978,21 +1003,32 @@ void GloabalLocalization::CallbackBaselink2Odom(const nav_msgs::msg::Odometry::S
     tf2::fromMsg(baselink2odom->pose.pose, mat_current);
     auto mat_imulink2odom = mat_current.matrix();
 
-    mat_baselink2odom_ = mat_imulink2odom * mat_imulink2baselink_.inverse();
+    const Eigen::Matrix4d odom_T_base_cur = mat_imulink2odom * mat_imulink2baselink_.inverse();
+    Eigen::Matrix4d odom2map_snap;
+    Eigen::Matrix4d baselink2map_snap;
+    {
+        std::lock_guard<std::mutex> lk(lock_mat_odom2map_);
+        // 锁内再复查一次闸门：防止在获锁前恰好发生归零复位
+        if (odom_stamp_s <= reset_min_stamp_.load())
+            return;
+        mat_baselink2odom_ = odom_T_base_cur;
+        odom2map_snap = mat_odom2map_;
+        baselink2map_snap = odom2map_snap * odom_T_base_cur;
+        mat_baselink2map_ = baselink2map_snap;
+    }
 
     Eigen::Isometry3d Isometry3d_baselink2map;
-    mat_baselink2map_ = mat_odom2map_ * mat_baselink2odom_;
-    Isometry3d_baselink2map.matrix() = mat_baselink2map_;
+    Isometry3d_baselink2map.matrix() = baselink2map_snap;
 
     /// 健康监测：只用本回调局部矩阵（odom/map 两套位姿都从局部量算），不再加锁读共享状态
     if (loc_health_enable_)
     {
-        const double health_x = mat_baselink2odom_(0, 3);
-        const double health_y = mat_baselink2odom_(1, 3);
-        const double health_yaw = std::atan2(mat_baselink2odom_(1, 0), mat_baselink2odom_(0, 0));
-        const double health_map_x = mat_baselink2map_(0, 3);
-        const double health_map_y = mat_baselink2map_(1, 3);
-        const double health_map_yaw = std::atan2(mat_baselink2map_(1, 0), mat_baselink2map_(0, 0));
+        const double health_x = odom_T_base_cur(0, 3);
+        const double health_y = odom_T_base_cur(1, 3);
+        const double health_yaw = std::atan2(odom_T_base_cur(1, 0), odom_T_base_cur(0, 0));
+        const double health_map_x = baselink2map_snap(0, 3);
+        const double health_map_y = baselink2map_snap(1, 3);
+        const double health_map_yaw = std::atan2(baselink2map_snap(1, 0), baselink2map_snap(0, 0));
         health_.OnOdom(health_x, health_y, health_yaw,
                        health_map_x, health_map_y, health_map_yaw, this->now().seconds());
         if (health_.HasPendingTransition())
@@ -1007,7 +1043,7 @@ void GloabalLocalization::CallbackBaselink2Odom(const nav_msgs::msg::Odometry::S
     pub_baselink2map_->publish(baselink2map);
 
     Eigen::Isometry3d Isometry3d_odom2map;
-    Isometry3d_odom2map.matrix() = mat_odom2map_;
+    Isometry3d_odom2map.matrix() = odom2map_snap;
     nav_msgs::msg::Odometry odom2map;
     odom2map.pose.pose = tf2::toMsg(Isometry3d_odom2map);
     odom2map.header.frame_id = "map";
@@ -1128,21 +1164,36 @@ void GloabalLocalization::CallbackBaselink2Odom(const nav_msgs::msg::Odometry::S
         pub_localization_3d_->publish(localization_3d_);
     }
 }
+void GloabalLocalization::ClearScanBuffer()
+{
+    std::lock_guard<std::mutex> lk(lock_scan_);
+    while (!que_pcd_scan_.empty())
+        que_pcd_scan_.pop();
+    if (pcd_scan_cur_)
+        pcd_scan_cur_->Clear();
+}
+
 void GloabalLocalization::CallbackScan(
     const sensor_msgs::msg::PointCloud2::SharedPtr scan_in_baselink)
 {
+    // 归零复位时间戳闸门：丢弃复位前在途的旧坐标系点云，防止污染滑动队列
+    const double scan_stamp_s = rclcpp::Time(scan_in_baselink->header.stamp).seconds();
+    if (scan_stamp_s <= reset_min_stamp_.load())
+        return;
+
     // 入参名历史遗留：实际订阅 /cloud_registered，点在 camera_init（odom）系
     auto cbk_s = std::chrono::high_resolution_clock::now();
     open3d::geometry::PointCloud pcd_recieved;
     // 单帧转换为open3d，几百us
     sensor_msgs::msg::PointCloud2::ConstSharedPtr const_scan_ptr = scan_in_baselink;
     open3d_conversions::rosToOpen3d(const_scan_ptr, pcd_recieved);
-    // 入队列
-    // pcd_recieved
+    // 入队列（全程由 lock_scan_ 保护，与 ClearScanBuffer / 定位线程互斥）
+    std::lock_guard<std::mutex> lk(lock_scan_);
+    if (scan_stamp_s <= reset_min_stamp_.load())
+        return;
     if (que_pcd_scan_.size() >= static_cast<size_t>(queue_maxsize_))
     {
         std::queue<open3d::geometry::PointCloud> que_temp;
-        lock_scan_.lock();
         pcd_scan_cur_->Clear();
         while (!que_pcd_scan_.empty())
         {
@@ -1150,7 +1201,6 @@ void GloabalLocalization::CallbackScan(
             que_temp.push(que_pcd_scan_.front());
             que_pcd_scan_.pop();
         }
-        lock_scan_.unlock();
         while (!que_temp.empty())
         {
             que_pcd_scan_.push(que_temp.front());
@@ -1961,6 +2011,8 @@ void GloabalLocalization::PublishLocStatus()
     kv_d("reset_suppress_remaining_s", s.reset_suppress_remaining_s, 2);
     kv_i("r3_reanchored", s.r3_reanchored ? 1 : 0);
     kv_d("r3_reanchor_confirm_remaining_s", s.r3_reanchor_confirm_remaining_s, 2);
+    kv_i("pending_clean_reset", s.pending_clean_reset ? 1 : 0);
+    kv_i("clean_reset_count", s.clean_reset_count);
     // 桥侧锁零当前发布值（观测用；-1=从未发布，桥未接锁）
     kv_i("loc_stop", loc_stop_published_);
 
@@ -2026,14 +2078,24 @@ bool GloabalLocalization::CommitRecoveryPose(const Eigen::Matrix4d &map_T_odom_n
                                              const std::string &reason,
                                              uint64_t expected_version,
                                              bool is_r2,
-                                             bool is_r3)
+                                             bool is_r3,
+                                             bool is_clean_reset,
+                                             double r2_corr_m,
+                                             double r2_corr_deg,
+                                             double reset_barrier_stamp)
 {
     /// 提交契约（plan §5.7）：版本校验 -> 写两个 odom2map -> 派生 baselink2map
     /// -> 版本 +1 -> KF 重锚 -> 强制下一拍重裁子图 -> 健康侧登记。
-    /// 全部在 lock_mat_odom2map_ 内完成，与 ICP 接受 / initialpose 互斥。
+    /// 全部在 lock_mat_odom2map_ 内完成，与 ICP 接受 / initialpose / odom 回调互斥。
     std::lock_guard<std::mutex> lk(lock_mat_odom2map_);
     if (pose_version_.load() != expected_version)
         return false;
+
+    if (reset_barrier_stamp > -1e8)
+    {
+        reset_min_stamp_.store(reset_barrier_stamp);
+        mat_baselink2odom_ = odom_T_base;
+    }
 
     const Eigen::Matrix4d map_T_base_new = map_T_odom_new * odom_T_base;
     mat_odom2map_ = map_T_odom_new;
@@ -2060,17 +2122,15 @@ bool GloabalLocalization::CommitRecoveryPose(const Eigen::Matrix4d &map_T_odom_n
     /// 哨兵：下一拍定位循环必定判定“需要重裁子图”，恢复立即生效而非等机器人走动
     last_loc_ = Eigen::Vector3d(0, 0, -5000);
 
-    /// 健康侧登记：last_good 换成新位姿、清连续拒收与 odom 基准。
-    /// R1 = 「回已知好的位姿」，次数记在 R1 预算；R2 = 「有界重定位」，
-    /// 提交后进入确认窗（等一次主 ICP 接受），LOST -> DEGRADED，不扣 R1 预算。
-    /// F2：钟在这里重取。调用方的 now 是发起 R2 之前的时刻（阻塞可达数秒），
-    /// 拿它登记 degraded_since_ 会让 degraded_hold 虚增、假性提前进 LOST。
     const double t_commit = this->now().seconds();
-    if (is_r3)
+    if (is_clean_reset)
+        health_.OnCleanResetCommitted(map_T_base_new, odom_T_base, new_version, t_commit);
+    else if (is_r3)
         /// R3 重锚：刷新 last_good + 开主 ICP 确认宽限；不扣 R1 预算、不置 r2_committed_。
         health_.OnR3ReanchorCommitted(map_T_base_new, odom_T_base, new_version, t_commit);
     else if (is_r2)
-        health_.OnR2Committed(map_T_base_new, odom_T_base, new_version, t_commit);
+        health_.OnR2Committed(map_T_base_new, odom_T_base, new_version, t_commit,
+                              r2_corr_m, r2_corr_deg);
     else
         health_.OnRecoveryCommitted(map_T_base_new, odom_T_base, new_version, t_commit);
 
@@ -2094,6 +2154,9 @@ void GloabalLocalization::MaybeRunRecovery(double now)
     /// - R3 只在 R2 窗口已到点 + last_good 够新 + 静止时成立（服务不可用则跳过），
     ///   复位成功后 health 重开一个 R2 窗口。
     /// 本拍一旦 R1 提交或 R3 已发起，就不再评估后续梯级（R2 会阻塞数秒）。
+    /// P1：若此前 R2 发生了大幅纠偏，且现已回到 OK 并物理停稳，先做一次 0.2 s 归零清图
+    if (TryCleanResetAfterR2(now))
+        return;
     if (TryRecoveryR1(now))
         return;
     if (TryRecoveryR3(now))
@@ -2477,8 +2540,26 @@ bool GloabalLocalization::RunR2Draw(bool global, double now, int draw_index)
     if (pose_version_.load() != ver)
         return fail("version_changed");
 
+    /// 计算本次 R2 纠偏幅度（相对 R2 前的漂移位姿），用于 P1 判定是否需回 OK 停稳后主动清图
+    Eigen::Matrix4d map_T_base_before;
+    {
+        std::lock_guard<std::mutex> lk(lock_mat_odom2map_);
+        map_T_base_before = mat_baselink2map_;
+    }
+    const double corr_m = std::hypot(map_T_base_final(0, 3) - map_T_base_before(0, 3),
+                                     map_T_base_final(1, 3) - map_T_base_before(1, 3));
+    const double yaw_before = std::atan2(map_T_base_before(1, 0), map_T_base_before(0, 0));
+    const double yaw_final = std::atan2(map_T_base_final(1, 0), map_T_base_final(0, 0));
+    double corr_deg = (yaw_final - yaw_before) * 180.0 / PI;
+    while (corr_deg > 180.0)
+        corr_deg -= 360.0;
+    while (corr_deg < -180.0)
+        corr_deg += 360.0;
+    corr_deg = std::fabs(corr_deg);
+
     if (!CommitRecoveryPose(M_c, odom_T_base, mode_global ? "R2_GLOBAL" : "R2_LOCAL",
-                            ver, /*is_r2=*/true))
+                            ver, /*is_r2=*/true, /*is_r3=*/false, /*is_clean_reset=*/false,
+                            corr_m, corr_deg))
     {
         health_.OnR2AttemptFailed("commit_version_changed");
         auto ev = MakeIncident("RECOVERY_FAIL", "commit_version_changed",
@@ -2497,6 +2578,8 @@ bool GloabalLocalization::RunR2Draw(bool global, double now, int draw_index)
             .Int("draw", draw_index)
             .Int("old_version", static_cast<long long>(ver))
             .Int("new_version", static_cast<long long>(pose_version_.load()))
+            .Num("corr_m", corr_m, 3)
+            .Num("corr_deg", corr_deg, 2)
             .Num("fitness_a", fit_a, 4)
             .Num("fitness_b", fit_b, 4)
             .Num("fitness_c", fit_c, 4)
@@ -2551,32 +2634,25 @@ bool GloabalLocalization::TryRecoveryR3(double now)
     {
         auto ev = MakeIncident("RECOVERY_ATTEMPT", "r3_fastlio_reset", now);
         ev.Str("stage", "r3")
-            .Bool("set_pose", false)
+            .Bool("set_pose", true)
             .Bool("clear_map", true)
             .Num("timeout_s", loc_recovery_r3_timeout_s_, 1);
         WriteIncident(ev);
     }
 
+    /// 归零复位：pos/rot/vel/ba/bg/ikd-Tree 全部清零到原点，避免在发散后的几百米外、
+    /// 歪斜坐标系里重建局部图；同步在锁内升时间戳闸门并按 odom_post=I*T_imu2base^-1 重锚。
     auto req = std::make_shared<fast_lio::srv::ResetPose::Request>();
-    req->set_pose = false; /// 不前推、不回退：只在当前 LIO 位姿上清图 + IMU 重初始化
+    req->set_pose = true;
     req->x = req->y = req->z = 0.0;
     req->roll = req->pitch = req->yaw = 0.0;
     req->clear_map = true;
-    /// 运动保护交给本侧静止窗（still_：odom 速度 ≤0.05 m/s + 1 s 路程 ≤0.10 m + ≥8 样本），
-    /// FAST-LIO 内部速度门限必须关掉（0 = 不检查）：
-    ///  - 服务里的速度是 EKF 状态量；reset+clear 后局部图重建期间无观测更新，
-    ///    纯 IMU 传播会让它短暂漂到 0.05–0.10 m/s（D3 实测，机器人物理静止、位置仅 cm 级变化）；
-    ///  - R3 只在 LOST 时使用，LOST 时这个状态量正是发散估计器的输出，不能当运动证据；
-    ///  - r3_max_attempts 默认 1，一次假 "moving" 拒绝就会把 R3 预算耗光。
-    /// 手动调用服务时仍可自行传 max_speed_mps 启用该保护。
     req->max_speed_mps = 0.0;
 
     RCLCPP_WARN(this->get_logger(),
-                "[loc_recovery] R3 start: FAST-LIO reset+clear (set_pose=false, "
+                "[loc_recovery] R3 start: FAST-LIO origin reset+clear (set_pose=true -> 0, "
                 "fastlio speed gate off; nav still window is the motion gate)");
 
-    /// 服务本身 <10 ms：只等这一个 future，不 spin（本节点是 MTE + 独立定位线程，
-    /// 绝不能再起执行器）。超时只表示服务没回，不据此做状态迁移（plan §6.5）。
     const double t_start = this->now().seconds();
     auto future = cli_fastlio_reset_pose_->async_send_request(req);
     const auto status = future.wait_for(std::chrono::duration<double>(loc_recovery_r3_timeout_s_));
@@ -2625,20 +2701,27 @@ bool GloabalLocalization::TryRecoveryR3(double now)
         return true;
     }
 
-    /// 重锚（P0-1）：复位只清 LIO 内部状态 + 局部图（set_pose=false，LIO 世界系不变），
-    /// 并不修正「以为自己在哪」。这里把 map 锚拉回 last_good：
-    ///     map_T_odom_new = last_good.map_T_base * odom_T_base^-1
-    /// 只改 map→odom，物理不动，重定位结果下一拍立即生效（last_loc_ 哨兵强制重裁子图）。
-    /// odom 取当前最新一帧：复位只清内部状态、位姿名义连续（无扫描期 0.2–0.4 s）。
-    /// 本线程在此阻塞，主 ICP 不可能并发接受；版本只可能被 initialpose 改掉，
-    /// 版本变了就放弃重锚（CommitRecoveryPose 内校验），退回只清图的旧行为。
+    // 复位成功：算时间戳闸门（任何 <= barrier 的在途旧 /Odometry 和 /cloud_registered 均丢弃），
+    // 并立即清空旧点云滑动队列，确保后续 ICP/R2 只吃新原点坐标系扫描。
+    double last_odom_s = t_start;
+    {
+        std::lock_guard<std::mutex> lk(lock_timestamp_);
+        last_odom_s = rclcpp::Time(timestamp_odom_).seconds();
+    }
+    const double barrier_stamp = std::max(last_odom_s, t_start);
+    reset_min_stamp_.store(barrier_stamp);
+    ClearScanBuffer();
+
+    /// 重锚：FastLIO 已归零到 (0,0,0,I)，复位后 odom_T_base = I * mat_imulink2baselink_^-1，
+    /// 故 map_T_odom_new = last_good.map_T_base * odom_T_base_post^-1。
+    /// 在 CommitRecoveryPose 锁内与 reset_min_stamp_ 同步切换，新首帧 odom 到达即无缝衔接。
     bool reanchored = false;
     if (loc_recovery_r3_reanchor_enable_)
     {
-        const Eigen::Matrix4d odom_T_base = mat_baselink2odom_;
+        const Eigen::Matrix4d odom_T_base_post = mat_imulink2baselink_.inverse();
         const uint64_t ver = pose_version_.load();
         const loc_health::LastGood good = health_.GetLastGood();
-        if (!good.valid || !good.map_T_base.allFinite() || !odom_T_base.allFinite())
+        if (!good.valid || !good.map_T_base.allFinite() || !odom_T_base_post.allFinite())
         {
             RCLCPP_WARN(this->get_logger(),
                         "[loc_recovery] R3 re-anchor skipped: last_good %s; clear-map only",
@@ -2646,14 +2729,15 @@ bool GloabalLocalization::TryRecoveryR3(double now)
         }
         else
         {
-            const Eigen::Matrix4d map_T_odom_new = good.map_T_base * odom_T_base.inverse();
+            const Eigen::Matrix4d map_T_odom_new = good.map_T_base * odom_T_base_post.inverse();
             if (!map_T_odom_new.allFinite())
             {
                 RCLCPP_WARN(this->get_logger(),
                             "[loc_recovery] R3 re-anchor skipped: non-finite map_T_odom; clear-map only");
             }
-            else if (!CommitRecoveryPose(map_T_odom_new, odom_T_base, "R3", ver,
-                                         /*is_r2=*/false, /*is_r3=*/true))
+            else if (!CommitRecoveryPose(map_T_odom_new, odom_T_base_post, "R3", ver,
+                                         /*is_r2=*/false, /*is_r3=*/true,
+                                         /*is_clean_reset=*/false, 0.0, 0.0, barrier_stamp))
             {
                 RCLCPP_WARN(this->get_logger(),
                             "[loc_recovery] R3 re-anchor skipped: pose_version changed (%llu -> %llu); "
@@ -2709,6 +2793,108 @@ bool GloabalLocalization::TryRecoveryR3(double now)
         .Bool("reanchored", reanchored)
         .Num("reset_suppress_remaining_s", s.reset_suppress_remaining_s, 2)
         .Num("reanchor_confirm_remaining_s", s.r3_reanchor_confirm_remaining_s, 2);
+    WriteIncident(ev);
+    return true;
+}
+
+bool GloabalLocalization::TryCleanResetAfterR2(double now)
+{
+    const loc_health::R3Decision d = health_.EvaluateCleanReset(now);
+    if (!d.ok)
+        return false;
+
+    if (!cli_fastlio_reset_pose_ ||
+        !cli_fastlio_reset_pose_->wait_for_service(std::chrono::milliseconds(100)))
+    {
+        health_.OnCleanResetFailed(now);
+        return false;
+    }
+
+    Eigen::Matrix4d anchor_map_T_base;
+    uint64_t ver = 0;
+    {
+        std::lock_guard<std::mutex> lk(lock_mat_odom2map_);
+        anchor_map_T_base = mat_baselink2map_;
+        ver = pose_version_.load();
+    }
+    if (!anchor_map_T_base.allFinite())
+    {
+        health_.OnCleanResetFailed(now);
+        return false;
+    }
+
+    auto req = std::make_shared<fast_lio::srv::ResetPose::Request>();
+    req->set_pose = true;
+    req->x = req->y = req->z = 0.0;
+    req->roll = req->pitch = req->yaw = 0.0;
+    req->clear_map = true;
+    req->max_speed_mps = 0.0;
+
+    RCLCPP_WARN(this->get_logger(),
+                "[loc_recovery] P1 clean-reset start: R2 大幅纠偏后停稳，归零清 FAST-LIO 局部图");
+    const double t_start = this->now().seconds();
+    auto future = cli_fastlio_reset_pose_->async_send_request(req);
+    if (future.wait_for(std::chrono::duration<double>(loc_recovery_r3_timeout_s_)) !=
+        std::future_status::ready)
+    {
+        cli_fastlio_reset_pose_->remove_pending_request(future.request_id);
+        health_.OnCleanResetFailed(this->now().seconds());
+        RCLCPP_WARN(this->get_logger(), "[loc_recovery] P1 clean-reset timeout");
+        return true;
+    }
+
+    std::shared_ptr<fast_lio::srv::ResetPose::Response> resp;
+    try
+    {
+        resp = future.get();
+    }
+    catch (const std::exception &e)
+    {
+        health_.OnCleanResetFailed(this->now().seconds());
+        RCLCPP_WARN(this->get_logger(), "[loc_recovery] P1 clean-reset exception: %s", e.what());
+        return true;
+    }
+    if (!resp || !resp->success)
+    {
+        health_.OnCleanResetFailed(this->now().seconds());
+        RCLCPP_WARN(this->get_logger(), "[loc_recovery] P1 clean-reset refused: %s",
+                    resp ? resp->message.c_str() : "null");
+        return true;
+    }
+
+    double last_odom_s = t_start;
+    {
+        std::lock_guard<std::mutex> lk(lock_timestamp_);
+        last_odom_s = rclcpp::Time(timestamp_odom_).seconds();
+    }
+    const double barrier_stamp = std::max(last_odom_s, t_start);
+    reset_min_stamp_.store(barrier_stamp);
+    ClearScanBuffer();
+
+    const Eigen::Matrix4d odom_T_base_post = mat_imulink2baselink_.inverse();
+    const Eigen::Matrix4d map_T_odom_new = anchor_map_T_base * odom_T_base_post.inverse();
+    const bool committed = CommitRecoveryPose(map_T_odom_new, odom_T_base_post, "P1_CLEAN_RESET",
+                                              ver, /*is_r2=*/false, /*is_r3=*/false,
+                                              /*is_clean_reset=*/true, 0.0, 0.0, barrier_stamp);
+    const double t_done = this->now().seconds();
+    if (!committed)
+    {
+        health_.OnCleanResetFailed(t_done);
+        RCLCPP_WARN(this->get_logger(),
+                    "[loc_recovery] P1 clean-reset re-anchor skipped: pose_version changed");
+        return true;
+    }
+
+    RCLCPP_WARN(this->get_logger(),
+                "[loc_recovery] P1 clean-reset committed in %.0f ms: odom -> (0,0,0), "
+                "map_T_base anchored at [%.3f %.3f]",
+                (t_done - t_start) * 1000.0, anchor_map_T_base(0, 3), anchor_map_T_base(1, 3));
+    auto ev = MakeIncident("RECOVERY_COMMIT", "p1_clean_reset", t_done);
+    ev.Str("stage", "p1_clean_reset")
+        .Num("elapsed_ms", (t_done - t_start) * 1000.0, 0)
+        .Num("map_T_base_x", anchor_map_T_base(0, 3), 3)
+        .Num("map_T_base_y", anchor_map_T_base(1, 3), 3)
+        .Int("new_version", static_cast<long long>(pose_version_.load()));
     WriteIncident(ev);
     return true;
 }

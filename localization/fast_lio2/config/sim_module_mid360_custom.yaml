@@ -7,7 +7,7 @@
         filter_size_surf: 0.05
         filter_size_map: 0.2
         cube_side_length: 30.0
-        runtime_pos_log_enable: true
+        runtime_pos_log_enable: false   # 2026-12-23: 关闭每帧日志累积与 20h 静态数组越界隐患
         map_file_path: "./test.pcd"
 
         common:
@@ -39,7 +39,7 @@
                             0.0,  0.0, -1.0 ]
 
         publish:
-            path_en: true
+            path_en: false              # 2026-12-23: 关闭无界 /path 轨迹数组累积
             effect_map_en: false
             map_en: false               # 2026-12-07 仿真同修A: 关闭 /Laser_map 累积
             scan_publish_en: true

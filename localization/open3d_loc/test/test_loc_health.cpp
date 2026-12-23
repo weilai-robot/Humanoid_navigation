@@ -1637,3 +1637,214 @@ TEST(DifferentialAcceptance, DefaultOffInertAcrossAllDelta4Inputs)
     EXPECT_DOUBLE_EQ(h.PeriodHint(2.5), 2.5);
     EXPECT_TRUE(h.DrainTransitions().empty());
 }
+
+// ===========================================================================
+// P0/P1：归零复位滑窗清零 + R2 大幅纠偏后的静止窗主动清图
+// ===========================================================================
+
+// P0：R3 归零复位后（odom 从 (-326,-53) 回到 (0,0)），OnR3Committed 必须清空
+// odom_hist_/has_odom_/pending_clean_reset，不能把坐标系归零误判为 330 m 跳变或高速度。
+TEST(CleanResetAndOriginRebase, R3OriginRebaseClearsOdomHistoryNoFakeSpike)
+{
+    HealthMonitor h;
+    Config cfg = R2Cfg();
+    cfg.suppress_after_reset_s = 2.0;
+    h.Configure(cfg);
+
+    const Eigen::Matrix4d odom_far = PoseXY(-326.47, -53.17, 0.0);
+    double t = 0.0;
+    PrepareR3Ready(h, t, odom_far);
+    ASSERT_TRUE(h.EvaluateR1(odom_far, 1, t).ok);
+    ExpireR2Window(h, odom_far, t);
+    ASSERT_TRUE(h.EvaluateR3(t + 15.3).ok);
+    ASSERT_TRUE(h.BeginR3Attempt(t + 15.3));
+
+    const Eigen::Matrix4d odom_origin = PoseXY(0.0, 0.0, 0.0);
+    const Eigen::Matrix4d map_good = PoseXY(0.47, 1.83, 0.0);
+    h.OnR3ReanchorCommitted(map_good, odom_origin, 2, t + 15.3);
+    h.OnR3Committed(t + 15.3);
+
+    // 紧接着在原点 (0,0) 喂入 15 帧 10 Hz 静止 odom：不得出现 330 m 假跳变或假高速
+    FeedStill(h, odom_origin, t + 15.6, 15);
+    const Snapshot s = h.Get(t + 17.0, true, 2);
+    EXPECT_LT(s.odom_jump_m, 0.01);
+    EXPECT_LT(s.odom_phys_peak_m, 0.01);
+    EXPECT_LT(s.odom_speed_mps, 0.01);
+    EXPECT_TRUE(s.still_odom);
+    EXPECT_FALSE(s.pending_clean_reset);
+}
+
+// P1 阈值判定：单次 R2 提交纠偏幅度 < 1.0 m 且 < 15° 不触发待清图；
+// ≥ 1.0 m 或 ≥ 15°（任一成立）均置 pending_clean_reset=true。
+TEST(CleanResetAndOriginRebase, R2CorrectionThresholdSetsPendingFlag)
+{
+    const Eigen::Matrix4d odom = PoseXY(1.0, 2.0, 0.0);
+    const Eigen::Matrix4d map_p = PoseXY(3.0, 0.0, 0.0);
+
+    // 1) 小幅纠偏（0.5 m / 5°）：不置待清图
+    {
+        HealthMonitor h;
+        h.Configure(R2Cfg());
+        h.Arm(0.0);
+        h.OnR2Committed(map_p, odom, 2, 1.0, 0.5, 5.0);
+        EXPECT_FALSE(h.Get(1.0, true, 2).pending_clean_reset);
+    }
+    // 2) 平移纠偏 ≥ 1.0 m：置待清图
+    {
+        HealthMonitor h;
+        h.Configure(R2Cfg());
+        h.Arm(0.0);
+        h.OnR2Committed(map_p, odom, 2, 1.0, 1.05, 2.0);
+        EXPECT_TRUE(h.Get(1.0, true, 2).pending_clean_reset);
+    }
+    // 3) 偏航纠偏 ≥ 15°（即使平移很小）：置待清图
+    {
+        HealthMonitor h;
+        h.Configure(R2Cfg());
+        h.Arm(0.0);
+        h.OnR2Committed(map_p, odom, 2, 1.0, 0.2, -16.0);
+        EXPECT_TRUE(h.Get(1.0, true, 2).pending_clean_reset);
+    }
+}
+
+// P1 准入门控：仅在 OK + 物理静止（still_odom）+ 无活跃指令（!has_cmd || still_cmd）
+// + 非抑制窗 + 冷却期满时才放行，不打断行进中的导航。
+TEST(CleanResetAndOriginRebase, EvaluateCleanResetGatesAndAdmits)
+{
+    HealthMonitor h;
+    Config cfg = R2Cfg();
+    cfg.r2_clean_reset_cooldown_s = 30.0;
+    h.Configure(cfg);
+    h.Arm(0.0);
+
+    const Eigen::Matrix4d odom = PoseXY(2.0, 0.0, 0.0);
+    const Eigen::Matrix4d map_p = PoseXY(4.0, 0.0, 0.0);
+
+    // 无待清图标志：not_pending
+    EXPECT_EQ(h.EvaluateCleanReset(1.0).reason, "not_pending");
+
+    // 触发一次大幅 R2 提交（当前状态转为 DEGRADED）
+    h.OnR2Committed(map_p, odom, 2, 1.0, 2.1, 0.0);
+    EXPECT_EQ(h.EvaluateCleanReset(1.1).reason, "state_not_ok");
+
+    // 连续 3 次高质量接受回到 OK（期间仍在走动，odom 非静止）
+    for (int i = 0; i < 15; ++i)
+    {
+        const double t = 1.2 + 0.1 * i;
+        h.OnCmd(0.3, 0.0, t);
+        h.OnOdom(2.0 + 0.3 * (t - 1.2), 0.0, 0.0, 4.0 + 0.3 * (t - 1.2), 0.0, 0.0, t);
+    }
+    h.OnAttempt(true, 0.97, 0.01, 0.1, 2.0);
+    h.OnAttempt(true, 0.97, 0.01, 0.1, 2.3);
+    h.OnAttempt(true, 0.97, 0.01, 0.1, 2.6);
+    ASSERT_EQ(h.Get(2.6, true, 2).state, State::OK);
+    EXPECT_EQ(h.EvaluateCleanReset(2.6).reason, "odom_not_still");
+
+    // 机器人停稳（still_odom=true），但 /cmd_vel 仍在发非零指令（still_cmd=false）：拒绝
+    for (int i = 0; i < 15; ++i)
+    {
+        const double t = 2.7 + 0.1 * i;
+        h.OnCmd(0.2, 0.0, t);
+        h.OnOdom(2.45, 0.0, 0.0, 4.45, 0.0, 0.0, t);
+    }
+    EXPECT_EQ(h.EvaluateCleanReset(4.1).reason, "cmd_active");
+
+    // /cmd_vel 静默满 static_cmd_hold_s (2.5 s) 且保持静止：放行！
+    for (int i = 1; i <= 26; ++i)
+    {
+        const double t = 4.1 + 0.1 * i;
+        h.OnCmd(0.0, 0.0, t);
+        h.OnOdom(2.45, 0.0, 0.0, 4.45, 0.0, 0.0, t);
+    }
+    const R3Decision d = h.EvaluateCleanReset(6.7);
+    ASSERT_TRUE(d.ok) << d.reason;
+    EXPECT_EQ(d.reason, "ok");
+}
+
+// P1 提交行为：清 pending_clean_reset、计数+1、开抑制窗、清 odom_hist_、不扣 R3 预算。
+TEST(CleanResetAndOriginRebase, CleanResetCommitUpdatesStateAndPreservesR3Budget)
+{
+    HealthMonitor h;
+    Config cfg = R2Cfg();
+    cfg.suppress_after_reset_s = 2.0;
+    cfg.r2_clean_reset_cooldown_s = 30.0;
+    h.Configure(cfg);
+    h.Arm(0.0);
+
+    const Eigen::Matrix4d odom_far = PoseXY(-50.0, 10.0, 0.0);
+    const Eigen::Matrix4d map_p = PoseXY(1.0, 2.0, 0.0);
+    h.OnR2Committed(map_p, odom_far, 2, 1.0, 3.0, 0.0);
+    FeedStill(h, odom_far, 1.1, 15); // 到 2.5
+    h.OnAttempt(true, 0.97, 0.01, 0.1, 1.5);
+    h.OnAttempt(true, 0.97, 0.01, 0.1, 2.0);
+    h.OnAttempt(true, 0.97, 0.01, 0.1, 2.5);
+    ASSERT_EQ(h.Get(2.5, true, 2).state, State::OK);
+    ASSERT_TRUE(h.EvaluateCleanReset(2.5).ok);
+
+    const Eigen::Matrix4d odom_origin = PoseXY(0.0, 0.0, 0.0);
+    h.OnCleanResetCommitted(map_p, odom_origin, 3, 2.5);
+
+    Snapshot s = h.Get(3.0, true, 3);
+    EXPECT_FALSE(s.pending_clean_reset);
+    EXPECT_EQ(s.clean_reset_count, 1);
+    EXPECT_EQ(s.r3_attempts, 0);
+    EXPECT_TRUE(s.reset_suppressed);
+    EXPECT_NEAR(s.reset_suppress_remaining_s, 1.5, 1e-9);
+
+    // 紧接着在原点 (0,0) 喂入静止 odom：不因 (-50,10)->(0,0) 触发假跳变
+    FeedStill(h, odom_origin, 3.0, 15); // 到 4.4
+    s = h.Get(4.4, true, 3);
+    EXPECT_LT(s.odom_jump_m, 0.01);
+    EXPECT_LT(s.odom_phys_peak_m, 0.01);
+    EXPECT_TRUE(s.still_odom);
+
+    // 冷却期内即使再次大幅 R2 回 OK，也不得重复清图
+    h.OnR2Committed(map_p, odom_origin, 4, 5.0, 2.0, 0.0);
+    FeedStill(h, odom_origin, 5.1, 15);
+    h.OnAttempt(true, 0.97, 0.01, 0.1, 5.5);
+    h.OnAttempt(true, 0.97, 0.01, 0.1, 6.0);
+    h.OnAttempt(true, 0.97, 0.01, 0.1, 6.5);
+    EXPECT_EQ(h.EvaluateCleanReset(6.5).reason, "cooldown");
+}
+
+// P1 失败冷却与开关关闭：失败保留 pending 并走冷却；r2_clean_reset_enable=false 完全禁用。
+TEST(CleanResetAndOriginRebase, CleanResetFailureCooldownAndDisableSwitch)
+{
+    const Eigen::Matrix4d odom = PoseXY(0.0, 0.0, 0.0);
+    const Eigen::Matrix4d map_p = PoseXY(1.0, 0.0, 0.0);
+
+    // 1) 失败保留 pending_clean_reset 且进入冷却
+    {
+        HealthMonitor h;
+        Config cfg = R2Cfg();
+        cfg.r2_clean_reset_cooldown_s = 30.0;
+        h.Configure(cfg);
+        h.Arm(0.0);
+        h.OnR2Committed(map_p, odom, 2, 1.0, 2.0, 0.0);
+        FeedStill(h, odom, 1.1, 15);
+        h.OnAttempt(true, 0.97, 0.01, 0.1, 1.5);
+        h.OnAttempt(true, 0.97, 0.01, 0.1, 2.0);
+        h.OnAttempt(true, 0.97, 0.01, 0.1, 2.5);
+        ASSERT_TRUE(h.EvaluateCleanReset(2.5).ok);
+
+        h.OnCleanResetFailed(2.5);
+        EXPECT_TRUE(h.Get(2.6, true, 2).pending_clean_reset);
+        FeedStill(h, odom, 8.9, 12); // 到 10.0，保证 odom 新鲜
+        EXPECT_EQ(h.EvaluateCleanReset(10.0).reason, "cooldown");
+
+        FeedStill(h, odom, 32.0, 12); // 到 33.1 (> 2.5 + 30.0)
+        EXPECT_TRUE(h.EvaluateCleanReset(33.1).ok);
+    }
+
+    // 2) r2_clean_reset_enable=false 时不置待清图且 EvaluateCleanReset 返回 clean_reset_disabled
+    {
+        HealthMonitor h;
+        Config cfg = R2Cfg();
+        cfg.r2_clean_reset_enable = false;
+        h.Configure(cfg);
+        h.Arm(0.0);
+        h.OnR2Committed(map_p, odom, 2, 1.0, 5.0, 45.0);
+        EXPECT_FALSE(h.Get(1.0, true, 2).pending_clean_reset);
+        EXPECT_EQ(h.EvaluateCleanReset(1.0).reason, "clean_reset_disabled");
+    }
+}

@@ -1160,8 +1160,9 @@ private:
             return;
         }
 
-        // 2) 可选：把 LIO 位姿设为给定值（camera_init 系；roll/pitch/yaw 为弧度，
-        //    R = Rz(yaw)·Ry(pitch)·Rx(roll)）
+        // 2) 清零发散态速度与偏置（无论 set_pose 真假：发散时 vel/ba/bg 均已失真，
+        //    不归零会让复位后首帧立刻飞车并全屏 No Effective Points!）；
+        //    set_pose=true 时同时重设 pos/rot（camera_init 系，R = Rz(yaw)·Ry(pitch)·Rx(roll)）。
         if (req->set_pose)
         {
             M3D R_new = (Eigen::AngleAxisd(req->yaw, V3D::UnitZ()) *
@@ -1169,14 +1170,17 @@ private:
                          Eigen::AngleAxisd(req->roll, V3D::UnitX())).toRotationMatrix();
             state_point.pos = V3D(req->x, req->y, req->z);
             state_point.rot = SO3(R_new);
-            state_point.vel = V3D(0, 0, 0);
-            kf.change_x(state_point);
         }
+        state_point.vel = V3D(0, 0, 0);
+        state_point.ba  = V3D(0, 0, 0);
+        state_point.bg  = V3D(0, 0, 0);
+        kf.change_x(state_point);
 
-        // 3) IMU 重初始化：IMU_init 会保留 pos/rot/vel、重估 bg、保留 ba
+        // 3) IMU 重初始化：重估 grav（按当前 rot 转世界系）、bg 与协方差 P
         p_imu->RestartInitialization();
 
-        // 4) 清输入缓冲（订阅回调也锁 mtx_buffer，保持一致）
+        // 4) 清输入缓冲与上一帧畸变后点云（防止 IMU_init 帧不写 feats_undistort，
+        //    导致拿复位前发散帧的旧点云直接建新 ikd-Tree）
         {
             std::lock_guard<std::mutex> lk(mtx_buffer);
             lidar_buffer.clear();
@@ -1185,6 +1189,8 @@ private:
         }
         lidar_pushed = false;
         Measures = MeasureGroup();
+        if (feats_undistort)
+            feats_undistort->clear();
 
         // 5) 复位扫描/滤波标志：下一帧只重锚 first_lidar_time
         flg_first_scan = true;

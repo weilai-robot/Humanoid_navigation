@@ -109,6 +109,7 @@ void ImuProcess::Reset()
   mean_acc      = V3D(0, 0, -1.0);
   mean_gyr      = V3D(0, 0, 0);
   angvel_last       = Zero3d;
+  acc_s_last        = Zero3d;
   imu_need_init_    = true;
   start_timestamp_  = -1;
   init_iter_num     = 1;
@@ -193,7 +194,10 @@ void ImuProcess::IMU_init(const MeasureGroup &meas, esekfom::esekf<state_ikfom, 
     N ++;
   }
   state_ikfom init_state = kf_state.get_x();
-  init_state.grav = S2(- mean_acc / mean_acc.norm() * G_m_s2);
+  // grav 在世界系 (camera_init) 下，mean_acc 在机体系 (imu) 下：
+  // 冷启动 rot=I 时等价于 -mean_acc；保留非单位 rot 复位时必须左乘 init_state.rot，
+  // 否则 R*(acc-ba)+grav != 0，静止下即产生持续虚假加速度导致飞车。
+  init_state.grav = S2(-(init_state.rot.toRotationMatrix() * mean_acc).normalized() * G_m_s2);
   
   //state_inout.rot = Eye3d; // Exp(mean_acc.cross(V3D(0, 0, -1 / scale_gravity)));
   init_state.bg  = mean_gyr;
@@ -361,6 +365,7 @@ void ImuProcess::Process(const MeasureGroup &meas,  esekfom::esekf<state_ikfom, 
     {
       cov_acc *= pow(G_m_s2 / mean_acc.norm(), 2);
       imu_need_init_ = false;
+      last_lidar_end_time_ = meas.lidar_end_time;
 
       cov_acc = cov_acc_scale;
       cov_gyr = cov_gyr_scale;
